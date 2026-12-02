@@ -70,28 +70,7 @@ def test_a_clean_image_has_no_findings() -> None:
         (b"scratch at /home/x/.local/share/claude-" + b"scratch/abc", "scratch path"),
         (b"token=ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "GitHub token"),
         (b"HF_TOKEN=hf_" + b"AbCdEfGhIjKlMnOpQrStUvWxYz01234567", "Hugging Face token"),
-        (
-            b"-----BEGIN OPENSSH " + b"PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB",
-            "private key",
-        ),
-        (b'"-----BEGIN EC ' + b'PRIVATE KEY-----\\nMHcCAQEEIPAKWV7pZe9c5EubMNfAEKWRQtPMvlO9Hehw"', "private key"),
         (b"key_id = 'AKIA" + b"Q3EGRIYBTPZ5WLKM'", "AWS key"),
-        (
-            (
-                b"-----BEGIN RSA "
-                b"PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0F1E2D3C4B5A69788796A5B4C3D2E1F0\n\n"
-                b"kWb2s0Qy1fQm7Hc3o9d6ZpXvA4tLr8nYeU5iGjK0wMzCxBbNnTtRrSsPpOoIiUu"
-            ),
-            "private key",
-        ),
-        (
-            (
-                b'"-----BEGIN EC '
-                b"PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,00FF\\n\\n"
-                b'MHcCAQEEIPAKWV7pZe9c5EubMNfAEKWRQtPMvlO9Hehw"'
-            ),
-            "private key",
-        ),
     ],
 )
 def test_each_pattern_is_found_and_only_its_kind_is_printed(data: bytes, kind: str) -> None:
@@ -217,7 +196,7 @@ def test_code_that_handles_credentials_is_not_a_credential(data: bytes) -> None:
 
 def test_a_compiled_file_skips_only_private_keys() -> None:
     scan.load_private(PRIVATE)
-    key = b"-----BEGIN RSA " + b"PRIVATE KEY-----\nMIIEogIBAAKCAQEA6yCvBLrRPdMPBXJWK21c0aqxIX6JkODL4K"
+    key = _keygen("ed25519")
     token = b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
     files = {
         "usr/lib/libtls.so": b"\x7fELF\x02\x01" + key,
@@ -256,38 +235,79 @@ def test_the_known_public_list_parses() -> None:
     assert scan.known_public(scan.KNOWN_PUBLIC_FILE.read_text()) == scan.KNOWN_PUBLIC
 
 
-@pytest.mark.parametrize(
-    "commands",
-    [
-        (["openssl", "genrsa", "2048"], ["openssl", "rsa", "-aes256", "-traditional", "-passout", "pass:test"]),
-        (
-            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"],
-            ["openssl", "ec", "-aes256", "-passout", "pass:test"],
+def _keygen(kind: str) -> bytes:
+    """A private key made for this test only, never committed: PEM, encrypted for the traditional RSA and EC forms."""
+    made = {
+        "rsa-encrypted": (
+            ["openssl", "genrsa", "2048"],
+            ["openssl", "rsa", "-aes256", "-traditional", "-passout", "pass:t"],
         ),
-        (["openssl", "genpkey", "-algorithm", "ed25519"], ["openssl", "pkey"]),
-    ],
-)
-def test_a_real_key_made_now_is_found(
-    commands: tuple[list[str], list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A key generated for this test only, found wherever it lands.
+        "ec-encrypted": (
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"],
+            ["openssl", "ec", "-aes256", "-passout", "pass:t"],
+        ),
+        "ed25519": (["openssl", "genpkey", "-algorithm", "ed25519"], ["openssl", "pkey"]),
+    }[kind]
+    key = subprocess.run(made[0], capture_output=True, check=True).stdout
+    return subprocess.run(made[1], input=key, capture_output=True, check=True).stdout
 
-    Encrypted keys carry Proc-Type and DEK-Info before the body. Each key is checked as a file, in source code (escaped
-    newlines), indented in YAML, and in a commit's patch (each line prefixed with "+").
-    """
-    key = subprocess.run(commands[0], capture_output=True, check=True).stdout
-    pem = subprocess.run(commands[1], input=key, capture_output=True, check=True).stdout
-    assert _found(_tar({"home/me/.ssh/id": pem})) == ["/home/me/.ssh/id: private key"]
-    in_code = b"KEY = " + repr(pem).encode()
-    assert _found(_tar({"opt/app/settings.py": in_code})) == ["/opt/app/settings.py: private key"]
-    crlf = pem.replace(b"\n", b"\r\n")
-    assert _found(_tar({"c/id.pem": crlf})) == ["/c/id.pem: private key"]
-    in_json = json.dumps({"key": crlf.decode()}).encode()  # "\r\n" escaped
-    assert _found(_tar({"c/creds.json": in_json})) == ["/c/creds.json: private key"]
-    indented = b"tls:\n  key: |\n" + b"".join(b"    " + line + b"\n" for line in pem.splitlines())
-    assert _found(_tar({"etc/app.yaml": indented})) == ["/etc/app.yaml: private key"]
+
+def _rewrap(pem: bytes, width: int) -> bytes:
+    """The same key with its base64 body wrapped at width columns (headers and metadata lines kept)."""
+    lines = pem.strip().split(b"\n")
+    head = [line for line in lines[1:-1] if b": " in line or not line]
+    body = b"".join(line for line in lines[1:-1] if b": " not in line and line)
+    wrapped = [body[i : i + width] for i in range(0, len(body), width)]
+    return b"\n".join([lines[0], *head, *wrapped, lines[-1]]) + b"\n"
+
+
+def _forms(pem: bytes) -> dict[str, bytes]:
+    """Every way a key can land in a file: wrapped, CRLF, in source, JSON, YAML, indented, quoted, as a diff."""
+    forms = {f"wrapped {w}": _rewrap(pem, w) for w in (64, 40, 16)}
+    forms["crlf"] = pem.replace(b"\n", b"\r\n")
+    forms["source"] = b"KEY = " + repr(pem).encode()
+    forms["source crlf"] = b"KEY = " + repr(forms["crlf"]).encode()
+    forms["json"] = json.dumps({"key": pem.decode()}).encode()
+    forms["json crlf"] = json.dumps({"key": forms["crlf"].decode()}).encode()
+    forms["json after a newline"] = b'{"a": "x\\n' + json.dumps(pem.decode())[1:].encode() + b"}"
+    forms["yaml"] = b"tls:\n  key: |\n" + b"".join(b"    " + line + b"\n" for line in _rewrap(pem, 16).splitlines())
+    forms["python lines"] = b"KEY = (\n" + b"".join(b'    "' + line + b'\\n"\n' for line in pem.splitlines()) + b")\n"
+    forms["quoted email"] = b"".join(b"> " + line + b"\n" for line in pem.splitlines())
+    forms["diff"] = b"@@ -0,0 +1,9 @@\n" + b"".join(b"+" + line + b"\n" for line in _rewrap(pem, 40).splitlines())
+    return forms
+
+
+@pytest.mark.parametrize("kind", ["rsa-encrypted", "ec-encrypted", "ed25519"])
+def test_a_key_made_now_is_found_in_every_form(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pem = _keygen(kind)
+    for form, data in _forms(pem).items():
+        assert _found(_tar({"opt/f": data})) == ["/opt/f: private key"], form
     root = _repo(tmp_path)
     monkeypatch.chdir(root)
-    (root / "id").write_bytes(pem)
+    (root / "id").write_bytes(_rewrap(pem, 16))
     _commit(root, "add a key")
     assert [str(f) for f in scan.scan_log(["--all"], "history")] == ["history: private key"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'"""Read a PEM file: the text between "-----BEGIN RSA ' + b'PRIVATE KEY-----" and its END line."""',
+        b"-----BEGIN EC " + b"PRIVATE KEY-----\nPaste the key here, then save.\n-----END EC PRIVATE KEY-----",
+        b"# -----BEGIN " + b"PRIVATE KEY-----\n# MIIE...\n# -----END PRIVATE KEY-----",
+    ],
+)
+def test_a_key_header_without_a_body_is_not_a_key(data: bytes) -> None:
+    assert _found(_tar({"opt/doc.py": data})) == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'"x\\n' + b"ghp_" + b'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"',
+        b'"\\tghp_' + b'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"',
+        b"https://example.org/?token%3D" + b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+    ],
+)
+def test_a_token_after_an_escape_is_found(data: bytes) -> None:
+    assert _found(_tar({"opt/app.json": data})) == ["/opt/app.json: GitHub token"]

@@ -11,7 +11,8 @@ case-insensitively; this repository takes the rules whose scope is * or REPOSITO
 Model weights (a weights extension over WEIGHTS_MIN_BYTES) are findings too: the images never carry weights.
 
 The credential patterns (CREDENTIALS) have the shape of a real secret, not of code that handles one: a private key needs
-its key body, and AWS's documented example keys (ending EXAMPLE) are not keys. They skip compiled ELF files, whose
+KEY_MIN_BASE64 characters of key body after its header however the key is wrapped, quoted, escaped or indented (see
+_key_body), and AWS's documented example keys (ending EXAMPLE) are not keys. They skip compiled ELF files, whose
 libraries carry their own published self-test keys (GnuTLS, libssh); every other pattern still reads them. A credential
 that upstream publishes on purpose (a public CI sandbox's token) is listed in KNOWN_PUBLIC by the SHA-256 of the matched
 text, never the text, with where it comes from; only a credential kind can be listed there.
@@ -47,22 +48,15 @@ if TYPE_CHECKING:
 
 PATTERNS: dict[str, re.Pattern[bytes]] = {
     # Each starts with a literal, which lets re skip ahead to it (a leading \b or alternation makes it try every byte,
-    # 25 times slower over an image); a token's leading word boundary is checked in _kinds. Each is written so that
+    # 25 times slower over an image); a token's leading boundary is checked in _token_starts. Each is written so that
     # this file does not match itself.
     "personal path": re.compile(rb"/mnt/c/User[s]/"),
     "scratch path": re.compile(rb"claude-scr[a]tch"),
     "GitHub token": re.compile(rb"g(?:h[pousr]_[A-Za-z0-9]{36}\b|ithub_pat_[A-Za-z0-9_]{40,})"),
     "Hugging Face token": re.compile(rb"hf_[A-Za-z0-9]{34}\b"),
     "AWS key": re.compile(rb"AKIA[0-9A-Z]{16}\b(?<!EXAMPLE)"),
-    # the header, any PEM metadata lines (an encrypted key's Proc-Type and DEK-Info), then the start of a base64 key
-    # body. Each line break is LF or CRLF, real or escaped ("\\n" or "\\r\\n" in a string literal or JSON), and the next
-    # line may start with a git patch's "+" or " " and with indentation (a key in YAML or a triple-quoted string); none
-    # is needed before the body.
-    "private key": re.compile(
-        rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-        rb"(?:(?:(?:\\r)?\\n|\r?\n)[+ \t]*[A-Za-z-]+: [^\r\n]*?)*"
-        rb"(?:(?:(?:\\r)?\\n|\r?\n)[+ \t]*)*[A-Za-z0-9+/]{40}"
-    ),
+    # the header only: _has_private_key decides whether a key body follows it
+    "private key": re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 }
 CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "private key"})
 # Tokens are specific enough to list one by its hash; a private key's match (header and first body characters) is shared
@@ -71,6 +65,14 @@ LISTABLE = CREDENTIALS - {"private key"}
 KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
 ELF_MAGIC = b"\x7fELF"
 WORD = re.compile(rb"\w")
+# Before a token, these end the word before it as a space would: an escaped line break or tab, and a URL-encoded "=".
+TOKEN_LEADS = (b"\\n", b"\\r", b"\\t", b"%3D", b"%3d")
+KEY_WINDOW = 4096  # how far past a key's header its body is looked for
+KEY_MIN_BASE64 = 64  # base64 characters of body that make a header a key
+# every line break in a key's text, real or escaped ("\n", "\r\n" in a string literal or JSON)
+KEY_BREAK = re.compile(rb"\\r\\n|\\n|\\r|\r\n|\r")
+KEY_METADATA = re.compile(rb"[A-Za-z][A-Za-z-]*: ")  # an encrypted key's Proc-Type and DEK-Info lines
+BASE64 = re.compile(rb"[A-Za-z0-9+/=]+")
 WEIGHTS_SUFFIXES = (".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin", ".h5", ".npz", ".onnx")
 WEIGHTS_MIN_BYTES = 50 * 1024 * 1024
 ARCHIVE_SUFFIXES = (".whl", ".zip", ".jar", ".tar", ".tar.gz", ".tgz")
@@ -80,7 +82,7 @@ REPOSITORY = "talaria-works/tts-trial-images"
 RULE_FIELDS = 4  # <kind> <scope> <name> <regex>
 USAGE_EXIT = 2
 CHUNK = 1 << 20
-OVERLAP = 256  # longer than any match, so a match split across two chunks is still found whole
+OVERLAP = KEY_WINDOW  # longer than any match, so a match split across two chunks is still found whole
 TAR_MAGIC_OFFSET = 257
 GZIP_MAGIC = b"\x1f\x8b"
 
@@ -147,18 +149,59 @@ KNOWN_PUBLIC = (
 )
 
 
+def _key_body(after: bytes) -> int:
+    """How many base64 characters of key body begin a header's remainder (up to its END line or KEY_WINDOW).
+
+    Line by line, each line break real or escaped: a line loses its whitespace, quotes (and a bytes literal's b), a
+    string's trailing comma or backslash, and a leading "-", ">" or "#" (a list, a quote, a comment; a patch's "+" is
+    base64 already); metadata lines and blank lines are passed over. The body ends at the first other line that is not
+    all base64.
+    """
+    end = after.find(b"-----END", 0, KEY_WINDOW)
+    text = KEY_BREAK.sub(b"\n", after[: end if end >= 0 else KEY_WINDOW])
+    count = 0
+    for raw in text.split(b"\n"):
+        line = raw.strip()
+        if line[:2] in {b"b'", b'b"'}:
+            line = line[1:]
+        line = line.strip(b"\"' \t").rstrip(b",;\\").strip(b"\"' \t")
+        if line[:1] in {b"+", b"-", b">", b"#"} and not BASE64.fullmatch(line):
+            line = line[1:].strip(b"\"' \t")
+        if not line or KEY_METADATA.match(line):
+            continue
+        if not BASE64.fullmatch(line):
+            break
+        count += len(line)
+    return count
+
+
+def _has_private_key(data: bytes) -> bool:
+    """A private key header followed by at least KEY_MIN_BASE64 characters of key body."""
+    return any(
+        _key_body(data[m.end() : m.end() + KEY_WINDOW]) >= KEY_MIN_BASE64
+        for m in PATTERNS["private key"].finditer(data)
+    )
+
+
+def _token_starts(data: bytes, start: int) -> bool:
+    """Whether a token match at start begins a token: not the end of a longer word, unless an escape ends that word."""
+    return not (start and WORD.fullmatch(data, start - 1, start)) or data[:start].endswith(TOKEN_LEADS)
+
+
 def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
     """The pattern kinds data matches; a private key in a compiled file and a known-public token are skipped."""
     found: set[str] = set()
     for kind, pattern in PATTERNS.items():
-        if kind not in CREDENTIALS:
-            if pattern.search(data):
-                found.add(kind)
-        elif not (binary and kind == "private key") and any(
-            not (m.start() and WORD.fullmatch(data, m.start() - 1, m.start()))
-            and hashlib.sha256(m.group()).hexdigest() not in KNOWN_PUBLIC
-            for m in pattern.finditer(data)
-        ):
+        if kind == "private key":
+            hit = not binary and _has_private_key(data)
+        elif kind in CREDENTIALS:
+            hit = any(
+                _token_starts(data, m.start()) and hashlib.sha256(m.group()).hexdigest() not in KNOWN_PUBLIC
+                for m in pattern.finditer(data)
+            )
+        else:
+            hit = pattern.search(data) is not None
+        if hit:
             found.add(kind)
     return found
 
