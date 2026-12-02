@@ -247,6 +247,7 @@ def _keygen(kind: str) -> bytes:
             ["openssl", "ec", "-aes256", "-passout", "pass:t"],
         ),
         "ed25519": (["openssl", "genpkey", "-algorithm", "ed25519"], ["openssl", "pkey"]),
+        "x25519": (["openssl", "genpkey", "-algorithm", "x25519"], ["openssl", "pkey"]),
     }[kind]
     key = subprocess.run(made[0], capture_output=True, check=True).stdout
     return subprocess.run(made[1], input=key, capture_output=True, check=True).stdout
@@ -274,17 +275,40 @@ def _forms(pem: bytes) -> dict[str, bytes]:
     forms["python lines"] = b"KEY = (\n" + b"".join(b'    "' + line + b'\\n"\n' for line in pem.splitlines()) + b")\n"
     forms["quoted email"] = b"".join(b"> " + line + b"\n" for line in pem.splitlines())
     forms["diff"] = b"@@ -0,0 +1,9 @@\n" + b"".join(b"+" + line + b"\n" for line in _rewrap(pem, 40).splitlines())
+    # the review of de78b74: each of these was missed
+    forms["log prefix"] = b"".join(b"INFO: " + line + b"\n" for line in pem.splitlines())
+    forms["json escaped"] = json.dumps({"key": pem.decode()}).encode().replace(b"/", b"\\/").replace(b"+", b"\\u002B")
+    forms["one line"] = b'KEY="' + b" ".join(pem.splitlines()) + b'"\n'
+    forms["docker env"] = b'{"Env":["TLS_KEY=' + b" ".join(pem.splitlines()) + b'"]}'
+    forms["concatenated"] = b'key = "' + b'" + "'.join(_rewrap(pem, 16).splitlines()) + b'"'
+    forms["html"] = b"<p>" + b"<br>".join(pem.splitlines()) + b"</p>"
+    forms["escaped tabs"] = b'"' + b"\\n\\t".join(pem.splitlines()) + b'"'
     return forms
 
 
-@pytest.mark.parametrize("kind", ["rsa-encrypted", "ec-encrypted", "ed25519"])
-def test_a_key_made_now_is_found_in_every_form(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pem = _keygen(kind)
-    for form, data in _forms(pem).items():
-        assert _found(_tar({"opt/f": data})) == ["/opt/f: private key"], form
+KEY_KINDS = ["rsa-encrypted", "ec-encrypted", "ed25519", "x25519"]
+FORMS = list(_forms(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"))
+
+
+@pytest.fixture(scope="module")
+def keys() -> dict[str, bytes]:
+    """One key of each kind, made once for the module."""
+    return {kind: _keygen(kind) for kind in KEY_KINDS}
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("kind", KEY_KINDS)
+def test_a_key_made_now_is_found_in_every_form(keys: dict[str, bytes], kind: str, form: str) -> None:
+    assert _found(_tar({"opt/f": _forms(keys[kind])[form]})) == ["/opt/f: private key"]
+
+
+@pytest.mark.parametrize("kind", KEY_KINDS)
+def test_a_committed_key_is_found_in_the_history(
+    keys: dict[str, bytes], kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = _repo(tmp_path)
     monkeypatch.chdir(root)
-    (root / "id").write_bytes(_rewrap(pem, 16))
+    (root / "id").write_bytes(_rewrap(keys[kind], 16))
     _commit(root, "add a key")
     assert [str(f) for f in scan.scan_log(["--all"], "history")] == ["history: private key"]
 
@@ -295,6 +319,8 @@ def test_a_key_made_now_is_found_in_every_form(kind: str, tmp_path: Path, monkey
         b'"""Read a PEM file: the text between "-----BEGIN RSA ' + b'PRIVATE KEY-----" and its END line."""',
         b"-----BEGIN EC " + b"PRIVATE KEY-----\nPaste the key here, then save.\n-----END EC PRIVATE KEY-----",
         b"# -----BEGIN " + b"PRIVATE KEY-----\n# MIIE...\n# -----END PRIVATE KEY-----",
+        b"-----BEGIN RSA " + b"PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0F1E2D3C\n\n...\n",
+        b'# "-----BEGIN ' + b'PRIVATE KEY-----...",\n# "-----BEGIN EC PRIVATE KEY-----...",\n_KEY_REGEX = re.compile(',
     ],
 )
 def test_a_key_header_without_a_body_is_not_a_key(data: bytes) -> None:
@@ -307,6 +333,8 @@ def test_a_key_header_without_a_body_is_not_a_key(data: bytes) -> None:
         b'"x\\n' + b"ghp_" + b'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"',
         b'"\\tghp_' + b'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"',
         b"https://example.org/?token%3D" + b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+        b"https://example.org/x%2F" + b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+        b'{"a": "\\u0022ghp_' + b'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"}',
     ],
 )
 def test_a_token_after_an_escape_is_found(data: bytes) -> None:

@@ -65,14 +65,26 @@ LISTABLE = CREDENTIALS - {"private key"}
 KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
 ELF_MAGIC = b"\x7fELF"
 WORD = re.compile(rb"\w")
-# Before a token, these end the word before it as a space would: an escaped line break or tab, and a URL-encoded "=".
-TOKEN_LEADS = (b"\\n", b"\\r", b"\\t", b"%3D", b"%3d")
+# Before a token, these end the word before it as a space would: an escaped line break or tab, a URL-encoded byte, a
+# JSON-escaped character.
+TOKEN_LEAD = re.compile(rb"(?:\\[nrt]|%[0-9A-Fa-f]{2}|\\u00[0-9A-Fa-f]{2})\Z")
 KEY_WINDOW = 4096  # how far past a key's header its body is looked for
-KEY_MIN_BASE64 = 64  # base64 characters of body that make a header a key
-# every line break in a key's text, real or escaped ("\n", "\r\n" in a string literal or JSON)
-KEY_BREAK = re.compile(rb"\\r\\n|\\n|\\r|\r\n|\r")
-KEY_METADATA = re.compile(rb"[A-Za-z][A-Za-z-]*: ")  # an encrypted key's Proc-Type and DEK-Info lines
-BASE64 = re.compile(rb"[A-Za-z0-9+/=]+")
+KEY_MIN_BASE64 = 44  # base64 characters of body that make a header a key (an ed25519 PKCS#8 body is 64)
+KEY_RUN = 16  # the shortest base64 run that counts as body (a body wrapped at 16 columns)
+KEY_RUN_RE = re.compile(rb"[A-Za-z0-9+/=]{%d,}" % KEY_RUN)
+ASCII = 0x80
+# every line break in a key's text, real, escaped ("\n", "\r\n" in a string literal or JSON) or HTML
+KEY_BREAK = re.compile(rb"\\r\\n|\\n|\\r|\r\n|\r|<br\s*/?>", re.IGNORECASE)
+KEY_TAB = re.compile(rb"\\t|\t")
+KEY_UNICODE = re.compile(rb"\\u([0-9A-Fa-f]{4})")
+# RFC 1421's PEM header lines (an encrypted key's Proc-Type and DEK-Info among them), and SSH2's Comment
+KEY_PEM_HEADER = re.compile(
+    rb"(?:Proc-Type|Content-Domain|DEK-Info|Originator-ID-Asymmetric|Originator-ID-Symmetric|Originator-Certificate"
+    rb"|Issuer-Certificate|MIC-Info|Recipient-ID-Asymmetric|Recipient-ID-Symmetric|Key-Info|Comment):",
+    re.IGNORECASE,
+)
+KEY_WORDS = re.compile(rb"[A-Za-z0-9]{2}")  # a line with words or numbers in it, which a body's end can't be
+KEY_LABEL = re.compile(rb"^[\s\"'+>#-]*(?:[A-Za-z][\w.-]*:\s*)+")  # a log prefix or label on a line ("INFO: ")
 WEIGHTS_SUFFIXES = (".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin", ".h5", ".npz", ".onnx")
 WEIGHTS_MIN_BYTES = 50 * 1024 * 1024
 ARCHIVE_SUFFIXES = (".whl", ".zip", ".jar", ".tar", ".tar.gz", ".tgz")
@@ -149,29 +161,33 @@ KNOWN_PUBLIC = (
 )
 
 
-def _key_body(after: bytes) -> int:
-    """How many base64 characters of key body begin a header's remainder (up to its END line or KEY_WINDOW).
+def _key_text(after: bytes) -> bytes:
+    r"""A header's remainder up to its END line or KEY_WINDOW, unescaped.
 
-    Line by line, each line break real or escaped: a line loses its whitespace, quotes (and a bytes literal's b), a
-    string's trailing comma or backslash, and a leading "-", ">" or "#" (a list, a quote, a comment; a patch's "+" is
-    base64 already); metadata lines and blank lines are passed over. The body ends at the first other line that is not
-    all base64.
+    JSON's \/ and \uXXXX become their characters, and <br> and every line break and tab, real or escaped, a real line
+    break or a space.
     """
     end = after.find(b"-----END", 0, KEY_WINDOW)
-    text = KEY_BREAK.sub(b"\n", after[: end if end >= 0 else KEY_WINDOW])
+    text = after[: end if end >= 0 else KEY_WINDOW].replace(b"\\/", b"/")
+    text = KEY_UNICODE.sub(lambda m: bytes([int(m[1], 16)]) if int(m[1], 16) < ASCII else b" ", text)
+    return KEY_TAB.sub(b" ", KEY_BREAK.sub(b"\n", text))
+
+
+def _key_body(after: bytes) -> int:
+    """How many base64 characters of key body follow a header (its remainder after the header).
+
+    Line by line: a line's base64 runs of KEY_RUN or more characters count, whatever surrounds them (indentation,
+    quotes, a label or log prefix, a patch's or a list's mark, string concatenation, a key squashed onto one line).
+    Blank, punctuation-only and label-only lines ("INFO: ") and PEM header lines (Proc-Type, DEK-Info and RFC 1421's
+    others) are passed over; the body ends at the first other line without such a run.
+    """
     count = 0
-    for raw in text.split(b"\n"):
-        line = raw.strip()
-        if line[:2] in {b"b'", b'b"'}:
-            line = line[1:]
-        line = line.strip(b"\"' \t").rstrip(b",;\\").strip(b"\"' \t")
-        if line[:1] in {b"+", b"-", b">", b"#"} and not BASE64.fullmatch(line):
-            line = line[1:].strip(b"\"' \t")
-        if not line or KEY_METADATA.match(line):
-            continue
-        if not BASE64.fullmatch(line):
+    for line in _key_text(after).split(b"\n"):
+        runs = KEY_RUN_RE.findall(line)
+        if runs:
+            count += sum(len(run) for run in runs)
+        elif KEY_PEM_HEADER.search(line) is None and KEY_WORDS.search(KEY_LABEL.sub(b"", line)):
             break
-        count += len(line)
     return count
 
 
@@ -185,7 +201,9 @@ def _has_private_key(data: bytes) -> bool:
 
 def _token_starts(data: bytes, start: int) -> bool:
     """Whether a token match at start begins a token: not the end of a longer word, unless an escape ends that word."""
-    return not (start and WORD.fullmatch(data, start - 1, start)) or data[:start].endswith(TOKEN_LEADS)
+    if not start or WORD.fullmatch(data, start - 1, start) is None:
+        return True
+    return TOKEN_LEAD.search(data, max(0, start - 6), start) is not None
 
 
 def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
