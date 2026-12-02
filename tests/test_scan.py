@@ -1,0 +1,176 @@
+"""tools.scan: patterns, masking, layers, archives, weights, and the git modes the hooks run."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import subprocess
+import tarfile
+import zipfile
+from typing import TYPE_CHECKING
+
+import pytest
+
+from tools import scan
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+# Stand-ins for the owner's private values, which no file here may spell out.
+PRIVATE = (
+    "# kind scope name regex\n"
+    "text * home /home/owner-x\n"
+    "path talaria-works/tts-trial-images host \\bnas\\.example-home\\.lan\\b\n"
+    "text someone/else other \\bnot-ours\\b\n"
+)
+
+
+@pytest.fixture(autouse=True)
+def _patterns(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Each test starts from the public patterns and no private source, and then loads its own."""
+    monkeypatch.setattr(scan, "PATTERNS", dict(scan.PATTERNS))
+    monkeypatch.delenv("SCAN_PATTERNS", raising=False)
+    monkeypatch.delenv("SCAN_PATTERNS_FILE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-config"))
+
+
+def _tar(files: dict[str, bytes], links: dict[str, str] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            archive.addfile(info)
+    return buf.getvalue()
+
+
+def _found(data: bytes) -> list[str]:
+    return [str(f) for f in scan.scan_tar(io.BytesIO(data))]
+
+
+def test_a_clean_image_has_no_findings() -> None:
+    files = {
+        "usr/bin/tool": b"\x7fELF\x00\x01/usr/lib/x86_64-linux-gnu/libc.so.6",
+        "opt/folivox/src/folivox/voices/catalog.json": b'{"en-peter-yearsley": {"source": "librivox.org"}}',
+    }
+    assert _found(_tar(files)) == []
+
+
+@pytest.mark.parametrize(
+    ("data", "kind"),
+    [
+        (b"copied from /mnt/c/" + b"Users/someone/Downloads/menu.docx", "personal path"),
+        (b"scratch at /home/x/.local/share/claude-" + b"scratch/abc", "personal path"),
+        (b"token=ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "GitHub token"),
+        (b"HF_TOKEN=hf_" + b"AbCdEfGhIjKlMnOpQrStUvWxYz01234567", "Hugging Face token"),
+        (b"-----BEGIN OPENSSH " + b"PRIVATE KEY-----\nb3Bl", "private key"),
+    ],
+)
+def test_each_pattern_is_found_and_only_its_kind_is_printed(data: bytes, kind: str) -> None:
+    assert _found(_tar({"etc/leak.txt": b"x\n" + data + b"\ny"})) == [f"/etc/leak.txt: {kind}"]
+
+
+def test_a_private_match_in_a_name_is_masked() -> None:
+    scan.load_private(PRIVATE)
+    out = _found(_tar({"home/owner-x/notes.txt": b"clean"}, links={"opt/link": "/home/owner-x/x"}))
+    assert out == ["[private home]/notes.txt (name): private home", "/opt/link (link): private home"]
+    assert all("owner-x" not in line for line in out)
+
+
+def test_private_patterns_load_from_the_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "cfg" / "hk" / "public-repo-guard.patterns"
+    config.parent.mkdir(parents=True)
+    config.write_text(PRIVATE)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    assert scan.load_private(scan.private_patterns())
+    assert [f.kind for f in scan.scan_bytes("/f", b"mounted at NAS.example-home.lan")] == ["private host"]
+    assert scan.scan_bytes("/f", b"a not-ours rule for another repository") == []
+
+
+def test_a_malformed_private_rule_is_refused() -> None:
+    with pytest.raises(ValueError, match="not <kind> <scope> <name> <regex>"):
+        scan.load_private("/home/owner-x\n")
+
+
+def test_a_file_a_later_layer_deletes_is_still_found() -> None:
+    lower = _tar({"opt/app/config.ini": b"root=/home/owner-x/app\n"})
+    upper = _tar({"opt/app/.wh.config.ini": b""})
+    saved = _tar({"blobs/sha256/aaaa": lower, "blobs/sha256/bbbb": upper, "index.json": b"{}"})
+    scan.load_private(PRIVATE)
+    assert _found(saved) == ["/blobs/sha256/aaaa!/opt/app/config.ini: private home"]
+
+
+def test_archives_inside_a_layer_are_opened() -> None:
+    zipped = io.BytesIO()
+    with zipfile.ZipFile(zipped, "w") as archive:
+        archive.writestr("pkg/settings.py", "CACHE = '/mnt/c/" + "Users/someone/cache'\n")
+    tgz = gzip.compress(_tar({"data/readme.txt": b"see /mnt/c/" + b"Users/someone"}))
+    layer = _tar({"opt/wheels/pkg-1.0-py3-none-any.whl": zipped.getvalue(), "opt/src/data.tar.gz": tgz})
+    assert _found(layer) == [
+        "/opt/wheels/pkg-1.0-py3-none-any.whl!/pkg/settings.py: personal path",
+        "/opt/src/data.tar.gz!/data/readme.txt: personal path",
+    ]
+
+
+def test_model_weights_are_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "WEIGHTS_MIN_BYTES", 64)
+    layer = _tar({"models/tts.safetensors": b"\0" * 64, "models/small.gguf": b"\0" * 8, "lib/libx.so": b"\0" * 64})
+    assert _found(layer) == ["/models/tts.safetensors: model weights"]
+
+
+def test_a_match_split_across_two_chunks_is_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "CHUNK", 16)
+    data = b"." * 10 + b"/mnt/c/" + b"Users/someone" + b"." * 40
+    assert [str(f) for f in scan.scan_stream("/f", io.BytesIO(data))] == ["/f: personal path"]
+
+
+def _repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / "README.md").write_text("clean\n")
+    _commit(root, "base")
+    return root
+
+
+def _commit(root: Path, message: str) -> None:
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", *identity, "commit", "-qm", message], cwd=root, check=True)
+
+
+def test_staged_needs_private_patterns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(_repo(tmp_path))
+    assert scan.main(["staged"]) == scan.USAGE_EXIT
+
+
+def test_staged_finds_a_private_value_in_a_staged_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SCAN_PATTERNS", PRIVATE)
+    (root / "notes.md").write_text("built on nas.example-home.lan\n")
+    subprocess.run(["git", "add", "notes.md"], cwd=root, check=True)
+    assert scan.main(["staged"]) == 1
+    (root / "notes.md").write_text("built on a rented box\n")
+    subprocess.run(["git", "add", "notes.md"], cwd=root, check=True)
+    assert scan.main(["staged"]) == 0
+
+
+def test_push_and_history_read_commit_messages_and_patches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SCAN_PATTERNS", PRIVATE)
+    assert scan.main(["push"]) == 0
+    (root / "a.txt").write_text("ok\n")
+    _commit(root, "copied from /home/owner-x/dev")
+    assert scan.main(["push"]) == 1
+    assert scan.main(["history"]) == 1
+
+
+def test_main_rejects_a_bad_command_line() -> None:
+    assert scan.main([]) == scan.USAGE_EXIT

@@ -1,0 +1,15 @@
+# Every rule at every severity fails the check, except these:
+failure-threshold: info
+ignored:
+  # DL3008 wants apt packages pinned to a version. The bases are pinned by digest, but Ubuntu's archive drops superseded
+  # versions from its -updates and -security pockets, so a pinned version stops installing within weeks; the content tag
+  # and the scan record what each image holds instead.
+  - DL3008
+  # DL3022 and DL3006 read "COPY --from=src" and "FROM base" as stages or images. Here they are bake's named contexts
+  # (models/*/model.hcl), which hadolint cannot see; policy/dockerfile.rego requires every COPY to read one and every
+  # FROM to name a build argument or context, with the image pinned by digest in the bake file.
+  - DL3022
+  - DL3006
+  # DL3064 flags any ENV name with KEY in it. policy/dockerfile.rego checks credential names (TOKEN, SECRET, PASSWORD)
+  # instead, which lets Tontaube's REQUIRE_API_KEY=0 (a switch that turns its API key off) through.
+  - DL3064

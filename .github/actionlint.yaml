@@ -1,0 +1,6 @@
+# actionlint 1.7.12 predates GitHub's self-repository syntax for reusable workflows ("uses: $/.github/workflows/x.yml",
+# which zizmor's self-repository audit asks for), and reads it as a malformed call. Drop this once actionlint knows it.
+paths:
+  .github/workflows/images.yml:
+    ignore:
+      - 'reusable workflow call "\$/\.github/workflows/build-one\.yml" at "uses" is not following the format'

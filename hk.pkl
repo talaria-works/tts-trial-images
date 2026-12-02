@@ -1,0 +1,78 @@
+// The one lint runner: `hk check --all` locally and in CI (checks.yml), and the git hooks (`mise run setup` installs
+// them, which a clone needs before its first commit): pre-commit lints the staged files and scans them for private
+// data (tools/scan.py, gitleaks); pre-push scans every commit not on a remote yet, in case one skipped the hook.
+// Check only: nothing here fixes or stages. Every tool is pinned in mise.toml (binaries) or uv.lock (Python); all blocking.
+// The version below must equal hk in mise.toml: pkl's amends takes only a literal (renovate.json's hk group moves both).
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+
+local function cmd(globs: List<String>, command: String): Step = new Step {
+  glob = globs
+  check = new CommandSpec {
+    command = command
+    effect = "read"
+  }
+}
+
+local linters = new Mapping<String, Step> {
+  ["ruff"] = cmd(List("**/*.py", "pyproject.toml"), "uv run --frozen ruff check && uv run --frozen ruff format --check")
+  // Strict over the whole project, not only the files given: a change to one module can break another's callers.
+  ["pyrefly"] = cmd(List("**/*.py", "pyproject.toml"), "uv run --frozen pyrefly check --progress-bar no")
+  // No escapes from the type checker or the linter: an ignore is a rule in pyproject.toml, with its reason.
+  ["no-suppressions"] = new Step {
+    glob = List("**/*.py")
+    check = new CommandSpec {
+      command = #"grep -nE '(type|pyrefly)\s*:\s*ignore|noqa' {{files}} && exit 1; [ $? -eq 1 ]"#
+      effect = "read"
+    }
+  }
+  ["uv-lock"] = cmd(List("pyproject.toml", "uv.lock"), "uv lock --check --offline --no-cache")
+  ["actionlint"] = cmd(List(".github/workflows/*.yml"), "actionlint {{files}}")
+  // Every audit at the pedantic persona; the online audits run when GH_TOKEN is set (CI sets it).
+  ["zizmor"] = cmd(List(".github/**/*.yml"), "zizmor --persona pedantic --no-progress .github")
+  ["shellcheck"] = cmd(List("**/*.sh"), "shellcheck --severity style {{files}}")
+  ["shfmt"] = cmd(List("**/*.sh"), "shfmt --diff --indent 2 --case-indent {{files}}")
+  ["hadolint"] = cmd(List("**/*Dockerfile"), "hadolint {{files}}")
+  // policy/dockerfile.rego over every Dockerfile, after its own unit tests.
+  // --namespace: the policy is package dockerfile, and conftest reads only package main without it.
+  ["conftest"] = cmd(List("**/*Dockerfile", "policy/*.rego"),
+    "conftest verify --policy policy && conftest test --namespace dockerfile --policy policy --parser dockerfile $(git ls-files '*Dockerfile')")
+  ["yamllint"] = cmd(List("**/*.yml", "**/*.yaml"), "uv run --frozen yamllint --strict {{files}}")
+  ["taplo"] = cmd(List("**/*.toml"), "taplo fmt --check {{files}} && taplo check {{files}}")
+  ["typos"] = cmd(List("**/*"), "typos {{files}}")
+  // Every model's bake definition resolves, and each published image has an upstream commit (tools/tags.py check).
+  ["bake"] = cmd(List("docker-bake.hcl", "models/**", "recipes/**", "tools/tags.py"), "uv run --frozen python -m tools.tags check")
+}
+
+// The privacy scans: tools/scan.py (the public patterns, and the owner's private ones from the guard rules, never
+// written here) and gitleaks. Findings name the pattern and the place, never the text.
+local function scan(mode: String): Step = cmd(List("**/*"), "uv run --frozen python -m tools.scan \(mode)")
+
+local before_commit = new Mapping<String, Step> {
+  ["privacy"] = scan("staged")
+  ["gitleaks"] = cmd(List("**/*"), "gitleaks git --pre-commit --staged --no-banner --redact .")
+}
+
+local before_push = new Mapping<String, Step> {
+  ["privacy"] = scan("push")
+  ["gitleaks"] = cmd(List("**/*"), "gitleaks git --no-banner --redact --log-opts='HEAD --not --remotes' .")
+}
+
+// The whole tree and every commit (CI's lint job; the private patterns there come from the SCAN_PATTERNS secret).
+local whole_tree = new Mapping<String, Step> {
+  ["privacy"] = scan("tree")
+  ["gitleaks"] = cmd(List("**/*"), "gitleaks git --no-banner --redact . && gitleaks dir --no-banner --redact .")
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = false
+    stash = "none"
+    steps = (linters) { ...before_commit }
+  }
+  ["pre-push"] {
+    steps = before_push
+  }
+  ["check"] {
+    steps = (linters) { ...whole_tree }
+  }
+}

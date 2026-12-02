@@ -1,0 +1,10 @@
+extends: default
+rules:
+  line-length:
+    max: 160
+  document-start: disable
+  truthy:
+    # GitHub Actions' "on:" key.
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1

@@ -1,0 +1,118 @@
+# Builds the images whose content tag the registry lacks (tools/tags.py plan), one job per image (build-one.yml), each
+# scanned before any push. Pull requests build without pushing; main publishes (the only job with packages: write); the
+# weekly run rebuilds every image without pushing, to catch an upstream that moved or vanished. "images" is the one
+# required check, whatever the models are.
+name: images
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: one image (a published bake target), or empty for all
+        type: string
+        default: ""
+      force:
+        description: build even when the registry has the tag
+        type: boolean
+        default: false
+      push:
+        description: push what builds (honoured on main only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the repository
+      packages: read # look up which tags the registry has
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+          FORCE: ${{ github.event_name == 'schedule' || inputs.force }}
+        run: |
+          args=(plan)
+          if [ -n "$TARGET" ]; then args+=(--target "$TARGET"); fi
+          if [ "$FORCE" = true ]; then args+=(--force); fi
+          matrix=$(PYTHONPATH=. python3 -P -m tools.tags "${args[@]}")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "to build: $matrix"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]' && !(github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.push))
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: read # check out the repository
+      packages: read # pull the registry cache
+    uses: $/.github/workflows/build-one.yml
+    with:
+      target: ${{ matrix.target }}
+      free-disk: ${{ matrix.free_disk }}
+    secrets:
+      scan-patterns: ${{ secrets.SCAN_PATTERNS }}
+
+  publish:
+    name: build (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.push)
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: read # check out the repository
+      packages: write # push the image and its registry cache
+    uses: $/.github/workflows/build-one.yml
+    with:
+      target: ${{ matrix.target }}
+      free-disk: ${{ matrix.free_disk }}
+      push: true
+    secrets:
+      scan-patterns: ${{ secrets.SCAN_PATTERNS }}
+
+  images:
+    name: images
+    if: always()
+    needs: [plan, build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every planned image built and scanned
+        env:
+          PLAN: ${{ needs.plan.result }}
+          BUILD: ${{ needs.build.result }}
+          PUBLISH: ${{ needs.publish.result }}
+        run: |
+          echo "plan: $PLAN, build: $BUILD, publish: $PUBLISH"
+          ok() { [ "$1" = success ] || [ "$1" = skipped ]; }
+          [ "$PLAN" = success ] && ok "$BUILD" && ok "$PUBLISH"

@@ -1,0 +1,109 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "local>talaria-works/renovate-config"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images pinned by digest in the bake files: a \"# renovate:\" line names the image above each NAME = \"[docker-image://]image:tag@sha256:...\"",
+      "managerFilePatterns": [
+        "/^docker-bake\\.hcl$/",
+        "/^models/[^/]+/model\\.hcl$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>docker) depName=(?<depName>\\S+)\\s*\\n\\s*[\\w-]+\\s*=\\s*\"(?:docker-image://)?[^\"@\\s]+:(?<currentValue>[^\":@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})\""
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "Upstream sources as git contexts in the bake files: a \"# renovate:\" line names the repository and the branch or tag the commit follows",
+      "managerFilePatterns": [
+        "/^docker-bake\\.hcl$/",
+        "/^models/[^/]+/model\\.hcl$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>git-refs|git-tags) depName=(?<depName>\\S+) currentValue=(?<currentValue>\\S+)\\s*\\n\\s*[\\w-]+\\s*=\\s*\"[^\"#]+#(?<currentDigest>[0-9a-f]{40})(?::[^\"]*)?\""
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "Other versions in the bake files (the QA layer's CPython): a \"# renovate:\" line names the package above NAME = \"version\"",
+      "managerFilePatterns": [
+        "/^docker-bake\\.hcl$/",
+        "/^models/[^/]+/model\\.hcl$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>python-version|pypi|github-releases) depName=(?<depName>\\S+)\\s*\\n\\s*[\\w-]+\\s*=\\s*\"(?<currentValue>[^\"]+)\""
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "hk.pkl names hk's release in its amends line, which mise.toml's hk must equal (grouped below)",
+      "managerFilePatterns": [
+        "/^hk\\.pkl$/"
+      ],
+      "matchStrings": [
+        "(?<prefix>amends \"package://github\\.com/jdx/hk/releases/download/)v(?<currentValue>\\d+\\.\\d+\\.\\d+)/hk@\\d+\\.\\d+\\.\\d+(?<suffix>#/Config\\.pkl\")"
+      ],
+      "depNameTemplate": "jdx/hk",
+      "datasourceTemplate": "github-releases",
+      "autoReplaceStringTemplate": "{{{prefix}}}v{{{newValue}}}/hk@{{{newValue}}}{{{suffix}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "A version a workflow pins in its env: a \"# renovate:\" line above NAME: version",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.yml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s*\\n\\s*[A-Z_]+: (?<currentValue>\\S+)"
+      ]
+    }
+  ],
+  "pip-compile": {
+    "managerFilePatterns": [
+      "/^recipes/qa/requirements\\.lock$/"
+    ]
+  },
+  "packageRules": [
+    {
+      "description": "hk in mise.toml and hk.pkl's package URL: one PR",
+      "matchPackageNames": [
+        "hk",
+        "jdx/hk"
+      ],
+      "groupName": "hk"
+    },
+    {
+      "description": "The QA layer's CPython stays on the studio's 3.11 line, which recipes/qa/requirements.lock is compiled for",
+      "matchFileNames": [
+        "docker-bake.hcl"
+      ],
+      "matchDepNames": [
+        "python"
+      ],
+      "allowedVersions": "<3.12"
+    },
+    {
+      "description": "The QA requirements are the studio image's versions (faster-whisper, CTranslate2, torch 2.5 with its CUDA 12.4 wheels): a person moves their minors and majors with the studio",
+      "matchFileNames": [
+        "recipes/qa/requirements.lock",
+        "recipes/qa/requirements.in"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "An upstream model source moves its image's tag and is rebuilt and scanned in the PR; a person reads what changed upstream before it merges",
+      "matchDatasources": [
+        "git-refs",
+        "git-tags"
+      ],
+      "automerge": false
+    }
+  ]
+}

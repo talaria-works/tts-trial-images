@@ -1,0 +1,77 @@
+# Lint, tests and the bake definitions, on every pull request and on main. No secrets. Every tool comes from mise.toml
+# and uv.lock (jdx/mise-action), so those are the one place the pins live.
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+env:
+  # renovate-config-validator's version, pinned here rather than in mise.toml: mise's npm backend refuses renovate's
+  # dependency tree under its supply-chain trust policy (a transitive package lost its provenance), and npx does not.
+  # renovate: datasource=npm depName=renovate
+  RENOVATE_VERSION: 45.6.4
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # gitleaks reads every commit
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - run: uv sync --frozen
+      - run: hk check --all
+        env:
+          GH_TOKEN: ${{ github.token }} # zizmor's online audits (read-only lookups of the pinned actions)
+          SCAN_PATTERNS: ${{ secrets.SCAN_PATTERNS }} # the owner's private patterns for tools/scan.py (masked findings)
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - run: uv run --frozen pytest
+      - run: conftest verify --policy policy
+
+  # Every model's bake definition resolves and tags at this commit (docker buildx bake --print, tools/tags.py).
+  validate:
+    name: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the history scan reads every commit
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install_args: python uv node
+      - run: uv run --frozen python -m tools.tags list
+      # The backstop for what skipped the hooks: every commit's message and patch, against every pattern.
+      - name: History privacy scan
+        run: uv run --frozen python -m tools.scan history
+        env:
+          SCAN_PATTERNS: ${{ secrets.SCAN_PATTERNS }} # the owner's private patterns (masked findings)
+      - name: Renovate config
+        run: npx --yes --package "renovate@$RENOVATE_VERSION" renovate-config-validator --strict renovate.json

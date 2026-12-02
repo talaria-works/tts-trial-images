@@ -1,0 +1,76 @@
+[project]
+name = "tts-trial-images"
+version = "0"
+description = "Build tooling for the TTS trial images: content tags and the privacy scan; nothing here is installed or shipped"
+requires-python = ">=3.12"
+license = "MIT"
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = ["pyrefly", "pytest", "ruff", "yamllint"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  # The formatter owns these; ruff's docs list them as conflicting with it.
+  "COM812",
+  "ISC001",
+  # D203/D213 contradict D211/D212, which this repository follows (no blank line before a class docstring; the summary on
+  # the docstring's first line).
+  "D203",
+  "D213",
+  # TRY003 forbids a message built at the raise; every error here carries the value it is about, which is the point.
+  "TRY003",
+  "EM102",
+  # CPY001 wants a copyright line in every file; LICENSE covers the whole repository.
+  "CPY001",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# tools/ runs docker and git, fixed argv lists with no shell, which is what S603 and S607 warn about (docker and git come
+# from PATH, as in every CI step).
+"tools/**" = ["S603", "S607"]
+# Tests: assert is pytest's API (S101); test functions document themselves by name (D103); git and docker as above.
+"tests/**" = ["S101", "D103", "S603", "S607"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pyrefly]
+python-version = "3.12"
+project-includes = ["tools", "tests"]
+use-ignore-files = false
+
+[tool.pyrefly.errors]
+# Strict: every kind pyrefly can report is an error, the Any kinds included (mypy --strict and more); no baseline.
+no-any-return = "error"
+implicit-any-parameter = "error"
+redundant-cast = "error"
+unannotated-return = "error"
+unannotated-parameter = "error"
+unannotated-attribute = "error"
+implicit-any = "error"
+explicit-any = "error"
+implicit-any-empty-container = "error"
+implicit-any-lambda = "error"
+implicit-any-type-argument = "error"
+implicit-reexport = "error"
+unused-ignore = "error"
+unknown-argument-type = "error"
+unknown-variable-type = "error"
+deprecated = "error"
+redundant-condition = "error"
+unnecessary-comparison = "error"
+unused-coroutine = "error"
+missing-override-decorator = "error"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+xfail_strict = true
