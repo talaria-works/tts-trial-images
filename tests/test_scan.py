@@ -12,6 +12,7 @@ import lzma
 import subprocess
 import tarfile
 import zipfile
+import zlib
 from typing import TYPE_CHECKING
 
 import pytest
@@ -666,20 +667,48 @@ def test_a_compressed_file_is_read_decompressed(ext: str) -> None:
     ]
 
 
-def test_a_compressed_file_is_read_to_its_cap_and_noted(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_compressed_file_past_the_cap_is_a_finding(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(scan, "DECOMPRESSED_MAX_BYTES", 1000)
-    monkeypatch.setattr(scan, "NOTES", [])
     scan.load_private(PRIVATE)
     layer = {
         "opt/late.gz": gzip.compress(b"a" * 2000 + b" nas.example-home.lan "),
         "opt/early.gz": gzip.compress(b" nas.example-home.lan " + b"a" * 2000),
         "opt/small.gz": gzip.compress(b"a" * 999),
     }
-    assert _found(_tar(layer)) == [f"/opt/early.gz: {HOST}"]
-    assert scan.NOTES == [
-        "/opt/late.gz: read to its first 1,000 bytes decompressed",
-        "/opt/early.gz: read to its first 1,000 bytes decompressed",
+    assert _found(_tar(layer)) == [f"/opt/late.gz: {scan.CUT}", f"/opt/early.gz: {HOST}", f"/opt/early.gz: {scan.CUT}"]
+
+
+def _gzip_with(data: bytes, *, name: bytes, comment: bytes) -> bytes:
+    """A gzip member whose header holds a file name and a comment (RFC 1952's FNAME and FCOMMENT)."""
+    deflate = zlib.compressobj(wbits=-15)
+    body = deflate.compress(data) + deflate.flush()
+    header = b"\x1f\x8b\x08\x18" + bytes(4) + b"\x00\x03" + name + b"\0" + comment + b"\0"
+    return header + body + zlib.crc32(data).to_bytes(4, "little") + len(data).to_bytes(4, "little")
+
+
+def test_a_compressed_file_s_own_bytes_are_read_too() -> None:
+    """A gzip header's name and comment, and data after a bzip2 or xz stream, which decompressing never shows."""
+    token = b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    layer = {
+        "opt/a.gz": _gzip_with(b"clean", name=b"/mnt/c/" + b"Users/someone/notes.txt", comment=b"key " + token),
+        "opt/b.bz2": bz2.compress(b"clean") + b" trailer " + token,
+        "opt/c.xz": lzma.compress(b"clean") + b" trailer /mnt/c/" + b"Users/someone",
+        "opt/d.gz": _gzip_with(b"clean", name=b"notes.txt", comment=b"a comment"),
+    }
+    assert gzip.decompress(layer["opt/a.gz"]) == b"clean"
+    assert _found(_tar(layer)) == [
+        "/opt/a.gz: personal path",
+        "/opt/a.gz: GitHub token",
+        "/opt/b.bz2: GitHub token",
+        "/opt/c.xz: personal path",
     ]
+
+
+def test_a_tar_is_told_inside_a_gzip_whose_first_member_is_short() -> None:
+    """A peek stops at the end of a gzip member; the tar's magic (byte 257 on) is in the second here."""
+    tarred = _tar({"a/readme.txt": b"see /mnt/c/" + b"Users/someone"})
+    layer = {"opt/src.tar.gz": gzip.compress(tarred[:100]) + gzip.compress(tarred[100:])}
+    assert _found(_tar(layer)) == ["/opt/src.tar.gz!/a/readme.txt: personal path"]
 
 
 def test_compressed_data_that_will_not_decompress_is_a_finding() -> None:
