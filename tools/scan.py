@@ -288,13 +288,19 @@ def _token_starts(data: bytes, start: int) -> bool:
 
 
 def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
-    """The pattern kinds data matches; a private key in a compiled file and a known-public token are skipped."""
+    """The pattern kinds data matches.
+
+    A compiled (ELF) file skips the private key check and the private rules, whose short names and IP shapes occur by
+    chance in binary code; the personal paths and tokens are still searched there, and a file's name always is.
+    """
     found: set[str] = set()
     lowered = data.lower() if PREFILTERS else b""
     for kind, pattern in PATTERNS.items():
         literals = PREFILTERS.get(kind)
         if literals is not None and not any(literal in lowered for literal in literals):
             continue
+        if binary and kind.startswith("private ") and kind != "private key":
+            continue  # the guard's rules are for text: in compiled code short names and IP shapes occur by chance
         if kind == "private key":
             hit = not binary and _has_private_key(data)
         elif kind in CREDENTIALS:

@@ -197,17 +197,36 @@ def test_code_that_handles_credentials_is_not_a_credential(data: bytes) -> None:
     assert _found(_tar({"usr/lib/python3/dist-packages/pkg/mod.py": data})) == []
 
 
-def test_a_compiled_file_skips_only_private_keys() -> None:
+def test_a_compiled_file_skips_private_keys_and_rules_only() -> None:
+    """ELF is told by its magic bytes, whatever the file is called."""
     scan.load_private(PRIVATE)
-    key = _keygen("ed25519")
+    elf = b"\x7fELF\x02\x01\x01\x00"
     token = b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
     files = {
-        "usr/lib/libtls.so": b"\x7fELF\x02\x01" + key,
-        "usr/lib/libx.so": b"\x7fELF\x02\x01 /home/owner-x/src",
-        "usr/bin/tool": b"\x7fELF\x02\x01 " + token,
+        "usr/lib/libtls.so": elf + _keygen("ed25519"),
+        "usr/lib/libhost.so": elf + b" nas.example-home.lan ",
+        "opt/tool.txt": elf + b" /home/owner-x/src ",  # ELF despite its name
+        "usr/bin/tool": elf + b" " + token,
+        "usr/bin/paths": elf + b" /mnt/c/" + b"Users/x ",
     }
-    assert sorted(_found(_tar(files))) == ["/usr/bin/tool: GitHub token", "/usr/lib/libx.so: private home"]
-    assert _found(_tar({"etc/key.pem": key})) == ["/etc/key.pem: private key"]
+    assert sorted(_found(_tar(files))) == ["/usr/bin/paths: personal path", "/usr/bin/tool: GitHub token"]
+
+
+def test_a_private_rule_still_reads_text_names_and_the_image_config() -> None:
+    scan.load_private(PRIVATE)
+    files = {
+        "etc/hosts": b"10.0.0.2 nas.example-home.lan\n",
+        "home/owner-x/lib.so": b"\x7fELF\x02\x01\x01\x00",
+        "blobs/sha256/" + "a" * 64: b'{"config": {"Env": ["NAS=nas.example-home.lan"]}}',
+        "usr/lib/notelf.so": b"not ELF: nas.example-home.lan",
+    }
+    assert sorted(_found(_tar(files))) == [
+        "/blobs/sha256/" + "a" * 64 + ": private host",
+        "/etc/hosts: private host",
+        "/usr/lib/notelf.so: private host",
+        "[private home]/lib.so (name): private home",
+    ]
+    assert _found(_tar({"etc/key.pem": _keygen("ed25519")})) == ["/etc/key.pem: private key"]
 
 
 def test_a_known_public_credential_is_skipped_and_no_other(monkeypatch: pytest.MonkeyPatch) -> None:
