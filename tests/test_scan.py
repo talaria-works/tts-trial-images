@@ -236,6 +236,44 @@ def test_the_elf_magic_alone_is_not_elf() -> None:
     assert not scan.is_elf(_elf(b"")[:63])
 
 
+# A FLAC stream's start (marker, then the STREAMINFO block header): NUL bytes from the fifth byte on
+FLAC = b"fLaC\x00\x00\x00\x22\x10\x00\x10\x00" + bytes(range(256))
+
+
+def test_a_binary_file_skips_only_the_non_path_private_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A NUL byte in the first 8,000 bytes (git's test) makes a file binary, in an owned path too.
+
+    A binary file that isn't ELF still has its keys found.
+    """
+    monkeypatch.setattr(scan, "CHUNK", 2 * scan.BINARY_SNIFF)  # the long file below spans several chunks
+    scan.load_private(PRIVATE)
+    token = b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    files = {
+        "opt/folivox/voices/a.flac": FLAC + b" nas.example-home.lan ",  # a non-path rule: skipped
+        "opt/folivox/voices/long.flac": FLAC + bytes(5 * scan.BINARY_SNIFF) + b" nas.example-home.lan ",  # skipped
+        "opt/folivox/voices/b.flac": FLAC + b" /home/owner-x/rec ",  # a path rule: found
+        "opt/folivox/voices/c.flac": FLAC + b" " + token,  # a token: found
+        "opt/folivox/voices/key.bin": FLAC + _keygen("ed25519"),  # binary but not ELF: the key is found
+    }
+    scope = scan.Scope(owned=("/opt/folivox",))
+    assert sorted(str(f) for f in scan.scan_tar(io.BytesIO(_tar(files)), "", 0, scope)) == [
+        f"/opt/folivox/voices/b.flac: {HOME}",
+        "/opt/folivox/voices/c.flac: GitHub token",
+        "/opt/folivox/voices/key.bin: private key",
+    ]
+
+
+def test_a_text_file_is_read_by_every_rule_whatever_its_first_bytes() -> None:
+    scan.load_private(PRIVATE)
+    files = {
+        "opt/a.txt": b"\x01\x02\xff\xfe\x7f text nas.example-home.lan",  # control and high bytes, no NUL: text
+        "opt/b.txt": b"x" * scan.BINARY_SNIFF + b"\0 nas.example-home.lan",  # the first NUL after 8,000 bytes: text
+    }
+    assert sorted(_found(_tar(files))) == [f"/opt/a.txt: {HOST}", f"/opt/b.txt: {HOST}"]
+    assert scan.is_binary(b"x" * (scan.BINARY_SNIFF - 1) + b"\0")
+    assert not scan.is_binary(b"x" * scan.BINARY_SNIFF + b"\0")
+
+
 def test_a_private_rule_still_reads_text_names_and_the_image_config() -> None:
     scan.load_private(PRIVATE)
     files = {

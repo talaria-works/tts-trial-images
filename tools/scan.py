@@ -15,10 +15,12 @@ Model weights (a weights extension over WEIGHTS_MIN_BYTES) are findings too: the
 The credential patterns (CREDENTIALS) have the shape of a real secret, not of code that handles one: a private key needs
 KEY_MIN_BASE64 characters of key body after its header however the key is wrapped, quoted, escaped or indented (see
 _key_body), and AWS's documented example keys (ending EXAMPLE) are not keys. A compiled file (a valid ELF header, see
-is_elf) skips the private key check, as its libraries carry published self-test keys (GnuTLS, libssh), and the
-private rules that aren't paths, whose short names and IP shapes occur there by chance; personal paths, path rules and
-tokens still read it. A token that upstream publishes on purpose (a public CI sandbox's) is listed in KNOWN_PUBLIC by
-the SHA-256 of the matched text, never the text, with the upstream file's URL; only a token kind can be listed.
+is_elf) skips the private key check, as its libraries carry published self-test keys (GnuTLS, libssh). A binary file
+(a NUL byte in its first BINARY_SNIFF bytes, as git decides; ELF is one) skips the private rules that aren't paths,
+whose short names and IP shapes occur by chance in compiled code, audio, models and compressed data. Personal paths,
+path rules and tokens read every file, and a file's name is always read. A token that upstream publishes on purpose (a
+public CI sandbox's) is listed in KNOWN_PUBLIC by the SHA-256 of the matched text, never the text, with the upstream
+file's URL; only a token kind can be listed.
 
     python -m tools.scan image IMAGE     every layer of a local image (docker save), its config and history included
     python -m tools.scan staged          the staged files (the pre-commit hook)
@@ -76,6 +78,7 @@ LISTABLE = CREDENTIALS - {"private key"}
 KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
 # A published image's label naming, space-separated, the paths the owner controls (models/<name>/model.hcl)
 OWNED_LABEL = "tts-trial-images.owned-paths"
+BINARY_SNIFF = 8000  # a file with a NUL byte in this many first bytes is binary (git's own test, buffer_is_binary)
 ELF_MAGIC = b"\x7fELF"
 ELF_HEADER = 64  # bytes read to check an ELF header (an ELF64 header's size)
 ELF_TYPES = 4  # e_type: relocatable, executable, shared object, core
@@ -323,12 +326,11 @@ def _token_starts(data: bytes, start: int) -> bool:
     return TOKEN_LEAD.search(data, max(0, start - 6), start) is not None
 
 
-def _kinds(data: bytes, *, binary: bool = False, private: bool = True) -> set[str]:
+def _kinds(data: bytes, *, elf: bool = False, binary: bool = False, private: bool = True) -> set[str]:
     """The pattern kinds data matches; private=False (content outside an image's owned paths) skips the private rules.
 
-    A compiled (ELF) file skips the private key check and the private rules that aren't paths, whose short names and IP
-    shapes occur by chance in binary code; personal paths, path rules and tokens are still searched there, and a
-    file's name always is.
+    elf (a compiled file) skips the private key check; binary (see is_binary) skips the private rules that aren't paths.
+    Personal paths, path rules and tokens are searched in every file.
     """
     found: set[str] = set()
     lowered = data.lower() if PREFILTERS else b""
@@ -337,9 +339,9 @@ def _kinds(data: bytes, *, binary: bool = False, private: bool = True) -> set[st
         if literals is not None and not any(literal in lowered for literal in literals):
             continue
         if kind.startswith("private rule ") and (not private or (binary and kind not in PATH_RULES)):
-            continue  # the guard's rules are for text: in compiled code short names and IP shapes occur by chance
+            continue  # the guard's rules are for text: in binary data short names and IP shapes occur by chance
         if kind == "private key":
-            hit = not binary and _has_private_key(data)
+            hit = not elf and _has_private_key(data)
         elif kind in CREDENTIALS:
             hit = any(
                 _token_starts(data, m.start()) and hashlib.sha256(m.group()).hexdigest() not in KNOWN_PUBLIC
@@ -366,13 +368,32 @@ def scan_bytes(where: str, data: bytes) -> list[Finding]:
     return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
 
-def scan_stream(where: str, stream: IO[bytes], *, binary: bool = False, private: bool = True) -> list[Finding]:
-    """scan_bytes over a stream, a chunk at a time with the end of the chunk before; each pattern reported once."""
+def is_binary(head: bytes) -> bool:
+    """Whether a file starting with head is binary: a NUL byte in its first BINARY_SNIFF bytes, as git decides."""
+    return b"\0" in head[:BINARY_SNIFF]
+
+
+def _read_full(stream: IO[bytes], size: int) -> bytes:
+    """Up to size bytes, fewer only at the end of the stream (a gzip stream's read can stop short)."""
+    data = stream.read(size)
+    while len(data) < size and (more := stream.read(size - len(data))):
+        data += more
+    return data
+
+
+def scan_stream(where: str, stream: IO[bytes], *, elf: bool = False, private: bool = True) -> list[Finding]:
+    """scan_bytes over a stream, a chunk at a time with the end of the chunk before; each pattern reported once.
+
+    Whether the file is binary is told by its first chunk (CHUNK is larger than BINARY_SNIFF).
+    """
     found: set[str] = set()
     tail = b""
-    while chunk := stream.read(CHUNK):
+    binary: bool | None = None
+    while chunk := _read_full(stream, CHUNK):
+        if binary is None:
+            binary = is_binary(chunk)
         window = tail + chunk
-        found.update(_kinds(window, binary=binary, private=private))
+        found.update(_kinds(window, elf=elf, binary=binary, private=private))
         tail = window[-OVERLAP:]
     return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
@@ -424,7 +445,7 @@ def scan_member(where: str, size: int, handle: IO[bytes], depth: int, scope: Sco
                         inner = Scope(private=scope.private)
                         yield from scan_member(f"{where}!/{info.filename}", info.file_size, member, depth + 1, inner)
     else:
-        yield from scan_stream(where, stream, binary=is_elf(head), private=scope.private)
+        yield from scan_stream(where, stream, elf=is_elf(head), private=scope.private)
 
 
 def is_owned(path: str, owned: tuple[str, ...]) -> bool:

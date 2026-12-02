@@ -168,7 +168,7 @@ def test_check_accepts_a_dirty_tree_and_names_each_image(checkout: Path, capsys:
     [
         (
             "docker-bake.hcl",
-            "folivox.git#c7421497c91b8ebec952f3f9ed91a523e5f8e5be:src",
+            "folivox.git#3042db37b3494f271872b5ed88e00195a0df7c21:src",
             "folivox.git#xall:src",
             "context folivox is not a git URL at a full commit",
         ),

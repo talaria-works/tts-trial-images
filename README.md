@@ -31,9 +31,10 @@ file, so they come from the owner's public-repo-guard rules (kept in homelab): o
 `~/.config/hk/public-repo-guard.patterns`, in CI from the `SCAN_PATTERNS` repository secret, which a push to the registry
 requires. Findings name the pattern and the place, never the text found. The credential patterns
 match real secrets, not code that handles them (a private key needs its body; AWS's documented example keys don't
-count). In compiled libraries (a valid ELF header) the key check and the private rules that aren't paths are skipped:
-libraries carry published self-test keys, and short names and IP shapes occur there by chance. Personal paths, path
-rules and tokens are still searched there. A token upstream publishes on purpose is skipped once it is listed, by hash,
+count). Compiled libraries (a valid ELF header) skip the key check, as they carry published self-test keys. Binary files
+(a NUL byte in the first 8,000 bytes, as git decides) skip the private rules that aren't paths: short names and IP
+shapes occur by chance in compiled code, audio, models and compressed data. Personal paths, path rules and tokens are
+searched in every file. A token upstream publishes on purpose is skipped once it is listed, by hash,
 in `tools/known-public.txt`. A private rule's name is private too: findings give only an id from its hash. In an image the private rules read
 only the owned paths each model declares (see "Adding a model"), every file name, and the config and history. The registry
 cache (`<image>:buildcache`) holds every build stage, which the scan does not read, so the packages stay private.
@@ -86,8 +87,8 @@ same tag; a change to any input changes exactly the tags that depend on it. `pyt
 
 The `images` workflow builds only the tags the registry lacks: pull requests build them without pushing, main pushes them,
 and a weekly run rebuilds every image without pushing. Only main publishes: its jobs alone get `packages: write`. `gh workflow run images.yml -f target=<image> -f force=true
--f push=true` rebuilds one by hand. `.github/workflows/build-one.yml` builds one image and can be called from other
-repositories with their own bake files.
+-f push=true` rebuilds one by hand. Both jobs run `.github/actions/build-image`, which tags, builds, scans and (on main)
+pushes one image.
 
 ## Development
 

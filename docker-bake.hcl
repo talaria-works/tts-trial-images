@@ -44,7 +44,7 @@ target "qa" {
     lock = "recipes/qa"
     # Folivox's src/ only (the package and its public-domain voices).
     # renovate: datasource=git-refs depName=https://github.com/shauneccles/folivox currentValue=xall
-    folivox = "https://github.com/shauneccles/folivox.git#c7421497c91b8ebec952f3f9ed91a523e5f8e5be:src"
+    folivox = "https://github.com/shauneccles/folivox.git#3042db37b3494f271872b5ed88e00195a0df7c21:src"
   }
   args = {
     # renovate: datasource=docker depName=ubuntu
