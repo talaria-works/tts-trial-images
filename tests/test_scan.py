@@ -278,6 +278,7 @@ def _forms(pem: bytes) -> dict[str, bytes]:
     forms["diff"] = b"@@ -0,0 +1,9 @@\n" + b"".join(b"+" + line + b"\n" for line in _rewrap(pem, 40).splitlines())
     # the review of de78b74: each of these was missed
     forms["log prefix"] = b"".join(b"INFO: " + line + b"\n" for line in pem.splitlines())
+    forms["timestamped log"] = b"".join(b"2026-12-02 05:01:08 INFO " + line + b"\n" for line in pem.splitlines())
     forms["json escaped"] = json.dumps({"key": pem.decode()}).encode().replace(b"/", b"\\/").replace(b"+", b"\\u002B")
     forms["one line"] = b'KEY="' + b" ".join(pem.splitlines()) + b'"\n'
     forms["docker env"] = b'{"Env":["TLS_KEY=' + b" ".join(pem.splitlines()) + b'"]}'
@@ -322,6 +323,10 @@ def test_a_committed_key_is_found_in_the_history(
         b"# -----BEGIN " + b"PRIVATE KEY-----\n# MIIE...\n# -----END PRIVATE KEY-----",
         b"-----BEGIN RSA " + b"PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0F1E2D3C\n\n...\n",
         b'# "-----BEGIN ' + b'PRIVATE KEY-----...",\n# "-----BEGIN EC PRIVATE KEY-----...",\n_KEY_REGEX = re.compile(',
+        # code naming long identifiers after a header string (the review of a7f7130)
+        b'const HEADER = "-----BEGIN ' + b'PRIVATE KEY-----";\n'
+        b"const decodedPrivateKeyBuffer = Buffer.from(encodedPrivateKeyMaterial, encodingName);\n"
+        b"const privateKeyObjectInstance = createPrivateKey(decodedPrivateKeyBuffer);\n",
     ],
 )
 def test_a_key_header_without_a_body_is_not_a_key(data: bytes) -> None:
@@ -342,6 +347,16 @@ def test_a_token_after_an_escape_is_found(data: bytes) -> None:
     assert _found(_tar({"opt/app.json": data})) == ["/opt/app.json: GitHub token"]
 
 
+@pytest.mark.parametrize("kind", KEY_KINDS)
+def test_a_documentation_example_with_a_truncated_key_is_not_a_key(keys: dict[str, bytes], kind: str) -> None:
+    lines = keys[kind].splitlines()
+    body = b"".join(line for line in lines[1:-1] if b": " not in line and line)
+    truncated = body[:60] + b"..." + body[-7:]
+    example = b'"PrivateKey": "' + lines[0] + b"\\n" + truncated + b"\\n" + lines[-1] + b'"'
+    assert _found(_tar({"usr/share/doc/aws/example.rst": example})) == []
+    assert _found(_tar({"usr/share/doc/aws/example.rst": example.replace(b"...", b"\xe2\x80\xa6")})) == []
+
+
 @pytest.mark.parametrize(
     ("branch", "literal"),
     [
@@ -354,6 +369,7 @@ def test_a_token_after_an_escape_is_found(data: bytes) -> None:
         (r"\d+abc", None),
         (r"(?i)abc", None),
         (r"(abc|def)", None),
+        ("Ünïcode-Host", "Ünïcode-Host".encode().lower()),
     ],
 )
 def test_a_rule_branch_gives_the_literal_every_match_starts_with(branch: str, literal: bytes | None) -> None:
@@ -384,3 +400,9 @@ def test_the_literal_prefilter_changes_no_result(data: bytes) -> None:
     scan.load_private(rules)
     plain = {kind for kind, pattern in scan.PATTERNS.items() if kind.startswith("private") and pattern.search(data)}
     assert {f.kind for f in scan.scan_bytes("f", data) if f.kind.startswith("private")} == plain
+
+
+def test_a_rule_with_a_comment_is_always_searched() -> None:
+    scan.load_private("text * commented abc(?#x|y)def\n")
+    assert scan.PREFILTERS["private commented"] is None
+    assert [f.kind for f in scan.scan_bytes("f", b"..ABCDEF..")] == ["private commented"]

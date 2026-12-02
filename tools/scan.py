@@ -87,8 +87,12 @@ KEY_PEM_HEADER = re.compile(
     rb"|Issuer-Certificate|MIC-Info|Recipient-ID-Asymmetric|Recipient-ID-Symmetric|Key-Info|Comment):",
     re.IGNORECASE,
 )
+KEY_MIXED = re.compile(rb"[0-9+/]")
+KEY_ALNUM = re.compile(rb"[A-Za-z0-9]")
+KEY_ELLIPSIS = re.compile(rb"\.\.\.|\xe2\x80\xa6")  # "..." or a UTF-8 "…"
 KEY_WORDS = re.compile(rb"[A-Za-z0-9]{2}")  # a line with words or numbers in it, which a body's end can't be
-KEY_LABEL = re.compile(rb"^[\s\"'+>#-]*(?:[A-Za-z][\w.-]*:\s*)+")  # a log prefix or label on a line ("INFO: ")
+# a line's log prefix or label: timestamps, "INFO:" or "[WARN]" style words
+KEY_LABEL = re.compile(rb"^[\s\"'+>#|-]*(?:(?:\d[\d:.,T/+-]*Z?|[A-Za-z][\w.-]*:|\[?[A-Z]{3,8}\]?)(?:\s+|$))*")
 WEIGHTS_SUFFIXES = (".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin", ".h5", ".npz", ".onnx")
 WEIGHTS_MIN_BYTES = 50 * 1024 * 1024
 ARCHIVE_SUFFIXES = (".whl", ".zip", ".jar", ".tar", ".tar.gz", ".tgz")
@@ -140,7 +144,8 @@ def load_private(text: str) -> bool:
         _, scope, name, expr = fields
         if scope in {"*", REPOSITORY}:
             PATTERNS[f"private {name}"] = re.compile(expr.encode(), re.IGNORECASE)
-            literals = [required_literal(branch) for branch in rule_branches(expr)]
+            # a (?#...) comment may hold any character, an alternation's bar too: such a rule is always searched
+            literals = [None] if "(?#" in expr else [required_literal(branch) for branch in rule_branches(expr)]
             PREFILTERS[f"private {name}"] = None if None in literals else [lit for lit in literals if lit]
             added = True
     return added
@@ -194,7 +199,8 @@ def required_literal(branch: str) -> bytes | None:
             break
         i += step
     literal = "".join(out)
-    return literal.lower().encode() if len(literal) >= MIN_LITERAL else None
+    # ASCII-only lowercasing, as bytes.lower() lowercases the data
+    return literal.encode().lower() if len(literal) >= MIN_LITERAL else None
 
 
 def known_public(text: str) -> frozenset[str]:
@@ -233,16 +239,21 @@ def _key_text(after: bytes) -> bytes:
 def _key_body(after: bytes) -> int:
     """How many base64 characters of key body follow a header (its remainder after the header).
 
-    Line by line: a line's base64 runs of KEY_RUN or more characters count, whatever surrounds them (indentation,
-    quotes, a label or log prefix, a patch's or a list's mark, string concatenation, a key squashed onto one line).
-    Blank, punctuation-only and label-only lines ("INFO: ") and PEM header lines (Proc-Type, DEK-Info and RFC 1421's
-    others) are passed over; the body ends at the first other line without such a run.
+    Line by line: a line's base64 runs of KEY_RUN or more characters with a digit, + or / in them (not an identifier)
+    count, whatever surrounds them (indentation, quotes, a label or log prefix, a patch's or a list's mark, string
+    concatenation, a key squashed onto one line), when they are two thirds of the line's letters and digits and the line
+    has no ellipsis (a documentation example's truncated key).
+    Blank, punctuation-only and prefix-only lines ("INFO: ", a timestamp) and PEM header lines (Proc-Type, DEK-Info
+    and RFC 1421's others) are passed over; the body ends at the first other line without such a run.
     """
     count = 0
     for line in _key_text(after).split(b"\n"):
         runs = KEY_RUN_RE.findall(line)
-        if runs:
-            count += sum(len(run) for run in runs)
+        body = sum(len(run) for run in runs if KEY_MIXED.search(run))
+        if body and body * 3 > len(KEY_ALNUM.findall(line)) * 2 and not KEY_ELLIPSIS.search(line):
+            count += body
+        elif runs and KEY_RUN_RE.fullmatch(line.strip(b" \t\"',;+>#|-")):
+            continue  # a body line that happens to have no digit, + or /
         elif KEY_PEM_HEADER.search(line) is None and KEY_WORDS.search(KEY_LABEL.sub(b"", line)):
             break
     return count
