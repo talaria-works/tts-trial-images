@@ -18,6 +18,8 @@ from tools import scan
 if TYPE_CHECKING:
     from pathlib import Path
 
+BEGIN = b"-----BEGIN "  # kept apart from "PRIVATE KEY" so that gitleaks reads no key here
+
 # Stand-ins for the owner's private values, which no file here may spell out.
 PRIVATE = (
     "# kind scope name regex\n"
@@ -289,7 +291,7 @@ def _forms(pem: bytes) -> dict[str, bytes]:
 
 
 KEY_KINDS = ["rsa-encrypted", "ec-encrypted", "ed25519", "x25519"]
-FORMS = list(_forms(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"))
+FORMS = list(_forms(BEGIN + b"PRIVATE KEY-----\nAAAA\n-----END " + b"PRIVATE KEY-----\n"))
 
 
 @pytest.fixture(scope="module")
@@ -322,7 +324,7 @@ def test_a_committed_key_is_found_in_the_history(
         b"-----BEGIN EC " + b"PRIVATE KEY-----\nPaste the key here, then save.\n-----END EC PRIVATE KEY-----",
         b"# -----BEGIN " + b"PRIVATE KEY-----\n# MIIE...\n# -----END PRIVATE KEY-----",
         b"-----BEGIN RSA " + b"PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0F1E2D3C\n\n...\n",
-        b'# "-----BEGIN ' + b'PRIVATE KEY-----...",\n# "-----BEGIN EC PRIVATE KEY-----...",\n_KEY_REGEX = re.compile(',
+        b'# "' + BEGIN + b'PRIVATE KEY-----...",\n# "' + BEGIN + b'EC PRIVATE KEY-----...",\n_KEY_REGEX = re.compile(',
         # code naming long identifiers after a header string (the review of a7f7130)
         b'const HEADER = "-----BEGIN ' + b'PRIVATE KEY-----";\n'
         b"const decodedPrivateKeyBuffer = Buffer.from(encodedPrivateKeyMaterial, encodingName);\n"
