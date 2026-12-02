@@ -52,12 +52,13 @@ PATTERNS: dict[str, re.Pattern[bytes]] = {
     "Hugging Face token": re.compile(rb"\bhf_[A-Za-z0-9]{34}\b"),
     "AWS key": re.compile(rb"\bAKIA[0-9A-Z]{16}\b(?<!EXAMPLE)"),
     # the header, any PEM metadata lines (an encrypted key's Proc-Type and DEK-Info), then the start of a base64 key
-    # body. Each line break is real or escaped ("\\n" in a string literal), and the next line may start with a git
-    # patch's "+" or " " and with indentation (a key in YAML or a triple-quoted string); none is needed before the body.
+    # body. Each line break is LF or CRLF, real or escaped ("\\n" or "\\r\\n" in a string literal or JSON), and the next
+    # line may start with a git patch's "+" or " " and with indentation (a key in YAML or a triple-quoted string); none
+    # is needed before the body.
     "private key": re.compile(
         rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-        rb"(?:(?:\\n|\r?\n)[+ \t]*[A-Za-z-]+: [^\r\n]*?)*"
-        rb"(?:(?:\\n|\r?\n)[+ \t]*)*[A-Za-z0-9+/]{40}"
+        rb"(?:(?:(?:\\r)?\\n|\r?\n)[+ \t]*[A-Za-z-]+: [^\r\n]*?)*"
+        rb"(?:(?:(?:\\r)?\\n|\r?\n)[+ \t]*)*[A-Za-z0-9+/]{40}"
     ),
 }
 CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "private key"})

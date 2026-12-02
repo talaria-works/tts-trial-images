@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
+import json
 import subprocess
 import tarfile
 import zipfile
@@ -277,6 +278,10 @@ def test_a_real_key_made_now_is_found(
     assert _found(_tar({"home/me/.ssh/id": pem})) == ["/home/me/.ssh/id: private key"]
     in_code = b"KEY = " + repr(pem).encode()
     assert _found(_tar({"opt/app/settings.py": in_code})) == ["/opt/app/settings.py: private key"]
+    crlf = pem.replace(b"\n", b"\r\n")
+    assert _found(_tar({"c/id.pem": crlf})) == ["/c/id.pem: private key"]
+    in_json = json.dumps({"key": crlf.decode()}).encode()  # "\r\n" escaped
+    assert _found(_tar({"c/creds.json": in_json})) == ["/c/creds.json: private key"]
     indented = b"tls:\n  key: |\n" + b"".join(b"    " + line + b"\n" for line in pem.splitlines())
     assert _found(_tar({"etc/app.yaml": indented})) == ["/etc/app.yaml: private key"]
     root = _repo(tmp_path)
