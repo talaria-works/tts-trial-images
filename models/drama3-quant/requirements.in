@@ -1,0 +1,8 @@
+# The converter's Python for tools/gguf/fish_drama3_convert.py (its header: gguf>=0.19, numpy>=1.26, safetensors>=0.5,
+# torch>=2.6 from the CPU-only index). Locked with:
+#   uv pip compile requirements.in --python-version 3.11 --python-platform x86_64-manylinux_2_28 --generate-hashes \
+#     --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match -o requirements.lock
+gguf==0.19.0
+numpy==1.26.4
+safetensors==0.8.0
+torch==2.9.1+cpu
