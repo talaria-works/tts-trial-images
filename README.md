@@ -35,8 +35,8 @@ code that handles them (a private key needs its body; AWS's documented example k
 valid ELF header) skip the key check, as they carry published self-test keys. In an image, binary files (a NUL byte in
 the first 8,000 bytes, as git decides) skip the private rules that aren't paths: short names and IP shapes occur by
 chance in compiled code, audio, models and compressed data. This repository's own files, commits and patches meet every
-rule whatever their bytes. Personal paths, path rules and tokens are searched in every file. A compressed file that
-won't decompress is a finding, and one that decompresses past 256 MiB is read that far and listed in the scan's output.
+rule whatever their bytes. Personal paths, path rules and tokens are searched in every file. A compressed file's own
+bytes are read as well as what it holds; one that won't decompress, or decompresses past 256 MiB, is a finding.
 A token upstream publishes on purpose is skipped once it is listed, by hash, in `tools/known-public.txt`. A private
 rule's name is private too: findings give only an id from its hash. In an image the private rules read only the owned
 paths each model declares (see "Adding a model"), every file name, and the config and history. The registry cache
