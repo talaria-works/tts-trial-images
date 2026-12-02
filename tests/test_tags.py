@@ -47,12 +47,13 @@ def _tags(root: Path) -> dict[str, str]:
 
 def test_every_model_is_published_with_its_upstream_commit(checkout: Path) -> None:
     got = _tags(checkout)
-    assert set(got) == {"tts-trial-audiocpp", "tts-trial-raon", "tts-trial-tontaube"}
+    assert set(got) == {"tts-trial-audiocpp", "tts-trial-drama3-quant", "tts-trial-raon", "tts-trial-tontaube"}
     assert all(TAG_RE.match(tag) for tag in got.values())
     # audio.cpp's commit in models/audiocpp/model.hcl, Tontaube's tag commit in models/tontaube/model.hcl
     assert got["tts-trial-audiocpp"].startswith("d3964d7e-")
     assert got["tts-trial-tontaube"].startswith("ef254ca3-")
     assert got["tts-trial-raon"].startswith("0dd28405-")
+    assert got["tts-trial-drama3-quant"].startswith("c4a38eec-")
 
 
 def test_same_inputs_give_the_same_tags(checkout: Path, tmp_path: Path) -> None:
@@ -143,6 +144,7 @@ def test_plan_skips_images_the_registry_has(checkout: Path, monkeypatch: pytest.
     monkeypatch.setattr(tags, "in_registry", in_registry)
     names = tags.published(tagger.defs)
     assert tags.plan(tagger, names, "", force=False) == [
+        {"target": "tts-trial-drama3-quant", "image": tagger.image("tts-trial-drama3-quant").ref, "free_disk": True},
         {"target": "tts-trial-raon", "image": tagger.image("tts-trial-raon").ref, "free_disk": False},
         {"target": "tts-trial-tontaube", "image": tagger.image("tts-trial-tontaube").ref, "free_disk": True},
     ]
@@ -160,6 +162,11 @@ def test_check_accepts_a_dirty_tree_and_names_each_image(checkout: Path, capsys:
         (
             "tts-trial-audiocpp: upstream d3964d7e, builds tts-trial-audiocpp audiocpp qa,"
             " owns /opt/audiocpp /opt/folivox /opt/qa/bin"
+        ),
+        (
+            "tts-trial-drama3-quant: upstream c4a38eec, builds tts-trial-drama3-quant drama3-quant"
+            " drama3-quant-build qa, owns /opt/audiocpp /opt/convert/requirements.lock /opt/convert/bin"
+            " /opt/folivox /opt/qa/bin"
         ),
         "tts-trial-raon: upstream 0dd28405, builds tts-trial-raon raon qa, owns /opt/model /opt/folivox /opt/qa/bin",
         "tts-trial-tontaube: upstream ef254ca3, builds tts-trial-tontaube tontaube qa, owns /opt/folivox /opt/qa/bin",
@@ -216,7 +223,12 @@ def test_a_published_image_without_an_upstream_commit_is_refused(checkout: Path)
 def test_list_prints_each_image(checkout: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert tags.main(["--root", str(checkout), "--registry", REGISTRY, "list"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert [line.split()[0] for line in lines] == ["tts-trial-audiocpp", "tts-trial-raon", "tts-trial-tontaube"]
+    assert [line.split()[0] for line in lines] == [
+        "tts-trial-audiocpp",
+        "tts-trial-drama3-quant",
+        "tts-trial-raon",
+        "tts-trial-tontaube",
+    ]
     assert lines[0].split()[1].startswith(f"{REGISTRY}/tts-trial-audiocpp:d3964d7e-")
 
 
