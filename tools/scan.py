@@ -651,11 +651,15 @@ def _findings(mode: str, image: str) -> list[Finding]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one scan; print each finding, masked; exit 1 on any."""
     parser = argparse.ArgumentParser(prog="python -m tools.scan", description=__doc__.splitlines()[0])
+    require_help = "fail when there are no private patterns"
+    parser.add_argument("--require-private", action="store_true", help=require_help)
+    # the flag after the mode too (image IMAGE --require-private): SUPPRESS keeps the value given before it otherwise
+    after = argparse.ArgumentParser(add_help=False)
+    after.add_argument("--require-private", action="store_true", default=argparse.SUPPRESS, help=require_help)
     sub = parser.add_subparsers(dest="mode", required=True)
-    sub.add_parser("image").add_argument("image")
+    sub.add_parser("image", parents=[after]).add_argument("image")
     for mode in ("staged", "push", "tree", "history"):
-        sub.add_parser(mode)
-    parser.add_argument("--require-private", action="store_true", help="fail when there are no private patterns")
+        sub.add_parser(mode, parents=[after])
     try:
         args = parser.parse_args(argv)
     except SystemExit:
