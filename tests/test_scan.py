@@ -688,3 +688,29 @@ def test_compressed_data_that_will_not_decompress_is_a_finding() -> None:
         "opt/notes.txt": b"BZh is how this line starts, and it is text",  # the magic alone is not bzip2
     }
     assert _found(_tar(layer)) == [f"/opt/broken.gz: {scan.UNREADABLE}"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--require-private", "image", "img"], ["image", "img", "--require-private"], ["tree", "--require-private"]],
+)
+def test_require_private_is_taken_before_or_after_the_mode(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    """The image workflow passes it after the image (image IMAGE --require-private).
+
+    With no private patterns, each form fails for want of them, never on the command line.
+    """
+    assert scan.main(argv) == scan.USAGE_EXIT
+    err = capsys.readouterr().err
+    assert "no private patterns" in err
+    assert "unrecognized" not in err
+
+
+def test_without_require_private_an_image_scan_runs_on_the_public_patterns(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_findings(_image: str) -> list[scan.Finding]:
+        return []
+
+    monkeypatch.setattr(scan, "scan_image", no_findings)
+    assert scan.main(["image", "img"]) == 0
+    assert "the public patterns only" in capsys.readouterr().err
