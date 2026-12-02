@@ -12,6 +12,7 @@ credentials.
 | --- | --- |
 | `tts-trial-audiocpp` | audio.cpp's `audiocpp_server`, `audiocpp_cli` and `audiocpp_gguf` (every model family; CUDA sm_80, sm_86, sm_89) in `/opt/audiocpp/bin`, with `model_specs` |
 | `tts-trial-tontaube` | the TontaubeV1.1 server, built by upstream's own Dockerfile |
+| `tts-trial-raon` | Raon-OpenTTS-1B's inference environment (krafton-ai/Raon-OpenTTS's code on PyTorch 2.7.1); the trial passes its server file in (`MODEL_SERVER`) |
 
 ## The privacy rule
 
@@ -50,7 +51,8 @@ paths each model declares (see "Adding a model"), every file name, and the confi
 docker-bake.hcl            shared: the _publish marker, the recipes as abstract targets, the QA layer (target qa)
 models/<name>/model.hcl    one model: every pin it has (upstream commit, base image digest, build arguments)
 models/<name>/...          only what that model needs beyond a recipe (a Dockerfile of its own, a lock file, a server shim)
-recipes/                   shared Dockerfiles: cmake-cuda (a CMake/CUDA project), qa and with-qa (the QA layer)
+recipes/                   shared Dockerfiles: cmake-cuda (a CMake/CUDA project), python-model (a PyTorch model's
+                           upstream code with a locked environment), qa and with-qa (the QA layer)
 tools/                     tags.py (content tags, the build plan) and scan.py (the privacy scan), with tests in tests/
 policy/                    conftest rules every Dockerfile follows (inputs from named contexts, pinned bases, no credentials)
 ```
@@ -77,7 +79,8 @@ config and history); third-party packages, pinned by digest or hash, can't hold 
 refuses a published target without the label. A model too big for a runner's free disk (about 87 GB) sets the label
 `"tts-trial-images.free-disk" = "true"` on its published target, and its build frees about 35 GB more first.
 
-`models/audiocpp/model.hcl` is the pattern for a recipe, `models/tontaube/` for a model with its own Dockerfile. Every
+`models/audiocpp/model.hcl` (CMake) and `models/raon/` (Python, with its `requirements.in`, `requirements.lock` and
+`start.sh`) are the patterns for a recipe, `models/tontaube/` for a model with its own Dockerfile. Every
 Dockerfile copies only from named contexts (`COPY --from=<context>`), and names its base image through a build argument:
 `policy/dockerfile.rego` refuses anything else, since that is what lets a tag cover every input.
 

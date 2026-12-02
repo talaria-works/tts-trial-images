@@ -63,7 +63,8 @@
   ],
   "pip-compile": {
     "managerFilePatterns": [
-      "/^recipes/qa/requirements\\.lock$/"
+      "/^recipes/qa/requirements\\.lock$/",
+      "/^models/[^/]+/requirements\\.lock$/"
     ]
   },
   "packageRules": [
