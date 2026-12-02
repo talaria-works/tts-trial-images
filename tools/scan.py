@@ -52,12 +52,18 @@ PATTERNS: dict[str, re.Pattern[bytes]] = {
     "Hugging Face token": re.compile(rb"\bhf_[A-Za-z0-9]{34}\b"),
     "AWS key": re.compile(rb"\bAKIA[0-9A-Z]{16}\b(?<!EXAMPLE)"),
     # the header, any PEM metadata lines (an encrypted key's Proc-Type and DEK-Info), then the start of a base64 key
-    # body; each newline real or escaped ("\\n" in a string literal), or none before the body
+    # body. Each line break is real or escaped ("\\n" in a string literal), and the next line may start with a git
+    # patch's "+" or " " and with indentation (a key in YAML or a triple-quoted string); none is needed before the body.
     "private key": re.compile(
-        rb"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?:\\n|\r?\n)[A-Za-z-]+: [^\r\n]*?)*(?:\\n|\r?\n)*[A-Za-z0-9+/]{40}"
+        rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+        rb"(?:(?:\\n|\r?\n)[+ \t]*[A-Za-z-]+: [^\r\n]*?)*"
+        rb"(?:(?:\\n|\r?\n)[+ \t]*)*[A-Za-z0-9+/]{40}"
     ),
 }
 CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "private key"})
+# Tokens are specific enough to list one by its hash; a private key's match (header and first body characters) is shared
+# by every key of its kind (every unencrypted OpenSSH key begins alike), so a key can never be listed.
+LISTABLE = CREDENTIALS - {"private key"}
 KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
 ELF_MAGIC = b"\x7fELF"
 WEIGHTS_SUFFIXES = (".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin", ".h5", ".npz", ".onnx")
@@ -116,16 +122,16 @@ def load_private(text: str) -> bool:
 
 
 def known_public(text: str) -> frozenset[str]:
-    """The SHA-256 hex digests in a known-public list: "<sha256> <kind>: <where upstream publishes it>" a line."""
+    """The SHA-256 hex digests in a known-public list: "<sha256> <token kind>: <upstream file URL> <what it is>"."""
     digests: set[str] = set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         digest, _, rest = line.partition(" ")
-        kind = rest.partition(":")[0]
-        if not re.fullmatch(r"[0-9a-f]{64}", digest) or kind not in CREDENTIALS:
-            msg = "a known-public line is not <sha256> <credential kind>: <source>"
+        kind, _, source = rest.partition(": ")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or kind not in LISTABLE or not source.startswith("https://"):
+            msg = "a known-public line is not <sha256> <token kind>: <upstream file URL> <what it is>"
             raise ValueError(msg)
         digests.add(digest)
     return frozenset(digests)
@@ -137,13 +143,13 @@ KNOWN_PUBLIC = (
 
 
 def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
-    """The pattern kinds data matches; credentials skip a compiled file and the known-public values."""
+    """The pattern kinds data matches; a private key in a compiled file and a known-public token are skipped."""
     found: set[str] = set()
     for kind, pattern in PATTERNS.items():
         if kind not in CREDENTIALS:
             if pattern.search(data):
                 found.add(kind)
-        elif not binary and any(
+        elif not (binary and kind == "private key") and any(
             hashlib.sha256(m.group()).hexdigest() not in KNOWN_PUBLIC for m in pattern.finditer(data)
         ):
             found.add(kind)

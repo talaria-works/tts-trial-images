@@ -205,32 +205,82 @@ def test_main_rejects_a_bad_command_line() -> None:
         b'"private_key": "-----BEGIN EC ' + b'PRIVATE KEY-----\\n<key bytes>\\n-----END EC PRIVATE KEY-----"',
         b'"PrivateKey": "-----BEGIN DSA ' + b'PRIVATE KEY-----<a very long private key string>"',
         b'"AccessKeyId": "AKIA' + b'IOSFODNN7EXAMPLE"',
+        b"# the header comes first:\n#   -----BEGIN RSA " + b"PRIVATE KEY-----\n#   then the body",
     ],
 )
 def test_code_that_handles_credentials_is_not_a_credential(data: bytes) -> None:
     assert _found(_tar({"usr/lib/python3/dist-packages/pkg/mod.py": data})) == []
 
 
-def test_a_compiled_file_skips_credentials_but_not_private_patterns() -> None:
+def test_a_compiled_file_skips_only_private_keys() -> None:
     scan.load_private(PRIVATE)
     key = b"-----BEGIN RSA " + b"PRIVATE KEY-----\nMIIEogIBAAKCAQEA6yCvBLrRPdMPBXJWK21c0aqxIX6JkODL4K"
-    files = {"usr/lib/libtls.so": b"\x7fELF\x02\x01" + key, "usr/lib/libx.so": b"\x7fELF\x02\x01 /home/owner-x/src"}
-    assert _found(_tar(files)) == ["/usr/lib/libx.so: private home"]
+    token = b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    files = {
+        "usr/lib/libtls.so": b"\x7fELF\x02\x01" + key,
+        "usr/lib/libx.so": b"\x7fELF\x02\x01 /home/owner-x/src",
+        "usr/bin/tool": b"\x7fELF\x02\x01 " + token,
+    }
+    assert sorted(_found(_tar(files))) == ["/usr/bin/tool: GitHub token", "/usr/lib/libx.so: private home"]
     assert _found(_tar({"etc/key.pem": key})) == ["/etc/key.pem: private key"]
 
 
 def test_a_known_public_credential_is_skipped_and_no_other(monkeypatch: pytest.MonkeyPatch) -> None:
     public = b"hf_" + b"PublicSandboxTokenForCi0123456789ab"
     other = b"hf_" + b"AbCdEfGhIjKlMnOpQrStUvWxYz01234567"
-    listed = scan.known_public(f"{hashlib.sha256(public).hexdigest()} Hugging Face token: a public CI sandbox\n")
+    line = f"{hashlib.sha256(public).hexdigest()} Hugging Face token: https://example.org/ci.py a public CI sandbox\n"
+    listed = scan.known_public(line)
     monkeypatch.setattr(scan, "KNOWN_PUBLIC", listed)
     assert _found(_tar({"opt/a.py": b"TOKEN = '" + public + b"'"})) == []
     assert _found(_tar({"opt/b.py": public + b" " + other})) == ["/opt/b.py: Hugging Face token"]
 
 
-def test_only_a_credential_can_be_known_public() -> None:
-    with pytest.raises(ValueError, match="credential kind"):
-        scan.known_public(f"{'0' * 64} private home: anywhere\n")
-    with pytest.raises(ValueError, match="credential kind"):
-        scan.known_public("not-a-digest Hugging Face token: x\n")
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"{'0' * 64} private home: https://example.org/x anywhere",
+        f"{'0' * 64} private key: https://example.org/x a self-test key",
+        f"{'0' * 64} Hugging Face token: a sandbox token, no URL",
+        "not-a-digest Hugging Face token: https://example.org/x",
+    ],
+)
+def test_only_a_token_with_its_source_can_be_known_public(line: str) -> None:
+    with pytest.raises(ValueError, match="token kind"):
+        scan.known_public(line)
+
+
+def test_the_known_public_list_parses() -> None:
     assert scan.known_public(scan.KNOWN_PUBLIC_FILE.read_text()) == scan.KNOWN_PUBLIC
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        (["openssl", "genrsa", "2048"], ["openssl", "rsa", "-aes256", "-traditional", "-passout", "pass:test"]),
+        (
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"],
+            ["openssl", "ec", "-aes256", "-passout", "pass:test"],
+        ),
+        (["openssl", "genpkey", "-algorithm", "ed25519"], ["openssl", "pkey"]),
+    ],
+)
+def test_a_real_key_made_now_is_found(
+    commands: tuple[list[str], list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key generated for this test only, found wherever it lands.
+
+    Encrypted keys carry Proc-Type and DEK-Info before the body. Each key is checked as a file, in source code (escaped
+    newlines), indented in YAML, and in a commit's patch (each line prefixed with "+").
+    """
+    key = subprocess.run(commands[0], capture_output=True, check=True).stdout
+    pem = subprocess.run(commands[1], input=key, capture_output=True, check=True).stdout
+    assert _found(_tar({"home/me/.ssh/id": pem})) == ["/home/me/.ssh/id: private key"]
+    in_code = b"KEY = " + repr(pem).encode()
+    assert _found(_tar({"opt/app/settings.py": in_code})) == ["/opt/app/settings.py: private key"]
+    indented = b"tls:\n  key: |\n" + b"".join(b"    " + line + b"\n" for line in pem.splitlines())
+    assert _found(_tar({"etc/app.yaml": indented})) == ["/etc/app.yaml: private key"]
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    (root / "id").write_bytes(pem)
+    _commit(root, "add a key")
+    assert [str(f) for f in scan.scan_log(["--all"], "history")] == ["history: private key"]

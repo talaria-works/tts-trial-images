@@ -1,4 +1,5 @@
-# Credentials that upstream publishes on purpose, which tools/scan.py does not report: one a line, the SHA-256 of the
-# matched text (never the text), the credential kind, and where it comes from. Only a credential kind can be listed;
-# a personal path or a private pattern never can. Add a line only after reading the match in the upstream source.
-5de261506c0ff857b7c1af7059f842fb0a36d1ca2e4895da542c5eb726f2c802 Hugging Face token: transformers' testing_utils.py, the token of Hugging Face's public hub-ci sandbox (in vLLM's image)
+# Tokens that upstream publishes on purpose, which tools/scan.py does not report: one a line, the SHA-256 of the matched
+# text (never the text), the token kind, the upstream file's URL, and what it is. Only a token kind can be listed (a
+# private key's match is shared by every key of its kind); a personal path or a private pattern never can. Add a line
+# only after reading the match in that upstream file, in a reviewed pull request.
+5de261506c0ff857b7c1af7059f842fb0a36d1ca2e4895da542c5eb726f2c802 Hugging Face token: https://github.com/huggingface/transformers/blob/main/src/transformers/testing_utils.py the token of Hugging Face's public hub-ci sandbox (in vLLM's image)
