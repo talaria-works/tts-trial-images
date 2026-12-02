@@ -67,7 +67,7 @@ def test_a_clean_image_has_no_findings() -> None:
     ("data", "kind"),
     [
         (b"copied from /mnt/c/" + b"Users/someone/Downloads/menu.docx", "personal path"),
-        (b"scratch at /home/x/.local/share/claude-" + b"scratch/abc", "personal path"),
+        (b"scratch at /home/x/.local/share/claude-" + b"scratch/abc", "scratch path"),
         (b"token=ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "GitHub token"),
         (b"HF_TOKEN=hf_" + b"AbCdEfGhIjKlMnOpQrStUvWxYz01234567", "Hugging Face token"),
         (
@@ -207,6 +207,8 @@ def test_main_rejects_a_bad_command_line() -> None:
         b'"PrivateKey": "-----BEGIN DSA ' + b'PRIVATE KEY-----<a very long private key string>"',
         b'"AccessKeyId": "AKIA' + b'IOSFODNN7EXAMPLE"',
         b"# the header comes first:\n#   -----BEGIN RSA " + b"PRIVATE KEY-----\n#   then the body",
+        b"x_hf_" + b"AbCdEfGhIjKlMnOpQrStUvWxYz01234567",  # inside a longer word: not a token
+        b"MYAKIA" + b"Q3EGRIYBTPZ5WLKM",
     ],
 )
 def test_code_that_handles_credentials_is_not_a_credential(data: bytes) -> None:

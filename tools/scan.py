@@ -46,11 +46,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 PATTERNS: dict[str, re.Pattern[bytes]] = {
-    # Each written so that this file does not match itself.
-    "personal path": re.compile(rb"/mnt/c/User[s]/|claude-scr[a]tch"),
-    "GitHub token": re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{40,}"),
-    "Hugging Face token": re.compile(rb"\bhf_[A-Za-z0-9]{34}\b"),
-    "AWS key": re.compile(rb"\bAKIA[0-9A-Z]{16}\b(?<!EXAMPLE)"),
+    # Each starts with a literal, which lets re skip ahead to it (a leading \b or alternation makes it try every byte,
+    # 25 times slower over an image); a token's leading word boundary is checked in _kinds. Each is written so that
+    # this file does not match itself.
+    "personal path": re.compile(rb"/mnt/c/User[s]/"),
+    "scratch path": re.compile(rb"claude-scr[a]tch"),
+    "GitHub token": re.compile(rb"g(?:h[pousr]_[A-Za-z0-9]{36}\b|ithub_pat_[A-Za-z0-9_]{40,})"),
+    "Hugging Face token": re.compile(rb"hf_[A-Za-z0-9]{34}\b"),
+    "AWS key": re.compile(rb"AKIA[0-9A-Z]{16}\b(?<!EXAMPLE)"),
     # the header, any PEM metadata lines (an encrypted key's Proc-Type and DEK-Info), then the start of a base64 key
     # body. Each line break is LF or CRLF, real or escaped ("\\n" or "\\r\\n" in a string literal or JSON), and the next
     # line may start with a git patch's "+" or " " and with indentation (a key in YAML or a triple-quoted string); none
@@ -67,6 +70,7 @@ CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "priva
 LISTABLE = CREDENTIALS - {"private key"}
 KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
 ELF_MAGIC = b"\x7fELF"
+WORD = re.compile(rb"\w")
 WEIGHTS_SUFFIXES = (".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin", ".h5", ".npz", ".onnx")
 WEIGHTS_MIN_BYTES = 50 * 1024 * 1024
 ARCHIVE_SUFFIXES = (".whl", ".zip", ".jar", ".tar", ".tar.gz", ".tgz")
@@ -151,7 +155,9 @@ def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
             if pattern.search(data):
                 found.add(kind)
         elif not (binary and kind == "private key") and any(
-            hashlib.sha256(m.group()).hexdigest() not in KNOWN_PUBLIC for m in pattern.finditer(data)
+            not (m.start() and WORD.fullmatch(data, m.start() - 1, m.start()))
+            and hashlib.sha256(m.group()).hexdigest() not in KNOWN_PUBLIC
+            for m in pattern.finditer(data)
         ):
             found.add(kind)
     return found
