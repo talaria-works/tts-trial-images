@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import subprocess
 import tarfile
@@ -68,7 +69,12 @@ def test_a_clean_image_has_no_findings() -> None:
         (b"scratch at /home/x/.local/share/claude-" + b"scratch/abc", "personal path"),
         (b"token=ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "GitHub token"),
         (b"HF_TOKEN=hf_" + b"AbCdEfGhIjKlMnOpQrStUvWxYz01234567", "Hugging Face token"),
-        (b"-----BEGIN OPENSSH " + b"PRIVATE KEY-----\nb3Bl", "private key"),
+        (
+            b"-----BEGIN OPENSSH " + b"PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB",
+            "private key",
+        ),
+        (b'"-----BEGIN EC ' + b'PRIVATE KEY-----\\nMHcCAQEEIPAKWV7pZe9c5EubMNfAEKWRQtPMvlO9Hehw"', "private key"),
+        (b"key_id = 'AKIA" + b"Q3EGRIYBTPZ5WLKM'", "AWS key"),
     ],
 )
 def test_each_pattern_is_found_and_only_its_kind_is_printed(data: bytes, kind: str) -> None:
@@ -174,3 +180,41 @@ def test_push_and_history_read_commit_messages_and_patches(tmp_path: Path, monke
 
 def test_main_rejects_a_bad_command_line() -> None:
     assert scan.main([]) == scan.USAGE_EXIT
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'_SK_START = b"-----BEGIN OPENSSH ' + b'PRIVATE KEY-----"',
+        b'"private_key": "-----BEGIN EC ' + b'PRIVATE KEY-----\\n<key bytes>\\n-----END EC PRIVATE KEY-----"',
+        b'"PrivateKey": "-----BEGIN DSA ' + b'PRIVATE KEY-----<a very long private key string>"',
+        b'"AccessKeyId": "AKIA' + b'IOSFODNN7EXAMPLE"',
+    ],
+)
+def test_code_that_handles_credentials_is_not_a_credential(data: bytes) -> None:
+    assert _found(_tar({"usr/lib/python3/dist-packages/pkg/mod.py": data})) == []
+
+
+def test_a_compiled_file_skips_credentials_but_not_private_patterns() -> None:
+    scan.load_private(PRIVATE)
+    key = b"-----BEGIN RSA " + b"PRIVATE KEY-----\nMIIEogIBAAKCAQEA6yCvBLrRPdMPBXJWK21c0aqxIX6JkODL4K"
+    files = {"usr/lib/libtls.so": b"\x7fELF\x02\x01" + key, "usr/lib/libx.so": b"\x7fELF\x02\x01 /home/owner-x/src"}
+    assert _found(_tar(files)) == ["/usr/lib/libx.so: private home"]
+    assert _found(_tar({"etc/key.pem": key})) == ["/etc/key.pem: private key"]
+
+
+def test_a_known_public_credential_is_skipped_and_no_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    public = b"hf_" + b"PublicSandboxTokenForCi0123456789ab"
+    other = b"hf_" + b"AbCdEfGhIjKlMnOpQrStUvWxYz01234567"
+    listed = scan.known_public(f"{hashlib.sha256(public).hexdigest()} Hugging Face token: a public CI sandbox\n")
+    monkeypatch.setattr(scan, "KNOWN_PUBLIC", listed)
+    assert _found(_tar({"opt/a.py": b"TOKEN = '" + public + b"'"})) == []
+    assert _found(_tar({"opt/b.py": public + b" " + other})) == ["/opt/b.py: Hugging Face token"]
+
+
+def test_only_a_credential_can_be_known_public() -> None:
+    with pytest.raises(ValueError, match="credential kind"):
+        scan.known_public(f"{'0' * 64} private home: anywhere\n")
+    with pytest.raises(ValueError, match="credential kind"):
+        scan.known_public("not-a-digest Hugging Face token: x\n")
+    assert scan.known_public(scan.KNOWN_PUBLIC_FILE.read_text()) == scan.KNOWN_PUBLIC

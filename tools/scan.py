@@ -10,6 +10,12 @@ case-insensitively; this repository takes the rules whose scope is * or REPOSITO
 (CI, a repository secret), else the file SCAN_PATTERNS_FILE names, else $XDG_CONFIG_HOME/hk/public-repo-guard.patterns.
 Model weights (a weights extension over WEIGHTS_MIN_BYTES) are findings too: the images never carry weights.
 
+The credential patterns (CREDENTIALS) have the shape of a real secret, not of code that handles one: a private key needs
+its key body, and AWS's documented example keys (ending EXAMPLE) are not keys. They skip compiled ELF files, whose
+libraries carry their own published self-test keys (GnuTLS, libssh); every other pattern still reads them. A credential
+that upstream publishes on purpose (a public CI sandbox's token) is listed in KNOWN_PUBLIC by the SHA-256 of the matched
+text, never the text, with where it comes from; only a credential kind can be listed there.
+
     python -m tools.scan image IMAGE     every layer of a local image (docker save), its config and history included
     python -m tools.scan staged          the staged files (the pre-commit hook)
     python -m tools.scan push            every commit not on a remote yet, messages and patches (the pre-push hook)
@@ -24,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import os
 import re
@@ -43,9 +50,13 @@ PATTERNS: dict[str, re.Pattern[bytes]] = {
     "personal path": re.compile(rb"/mnt/c/User[s]/|claude-scr[a]tch"),
     "GitHub token": re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{40,}"),
     "Hugging Face token": re.compile(rb"\bhf_[A-Za-z0-9]{34}\b"),
-    "AWS key": re.compile(rb"\bAKIA[0-9A-Z]{16}\b"),
-    "private key": re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    "AWS key": re.compile(rb"\bAKIA[0-9A-Z]{16}\b(?<!EXAMPLE)"),
+    # the header, then (after a newline, real or escaped, or none) the start of a base64 key body
+    "private key": re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\\n|\r?\n)?[A-Za-z0-9+/]{40}"),
 }
+CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "private key"})
+KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
+ELF_MAGIC = b"\x7fELF"
 WEIGHTS_SUFFIXES = (".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin", ".h5", ".npz", ".onnx")
 WEIGHTS_MIN_BYTES = 50 * 1024 * 1024
 ARCHIVE_SUFFIXES = (".whl", ".zip", ".jar", ".tar", ".tar.gz", ".tgz")
@@ -101,6 +112,41 @@ def load_private(text: str) -> bool:
     return added
 
 
+def known_public(text: str) -> frozenset[str]:
+    """The SHA-256 hex digests in a known-public list: "<sha256> <kind>: <where upstream publishes it>" a line."""
+    digests: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        digest, _, rest = line.partition(" ")
+        kind = rest.partition(":")[0]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or kind not in CREDENTIALS:
+            msg = "a known-public line is not <sha256> <credential kind>: <source>"
+            raise ValueError(msg)
+        digests.add(digest)
+    return frozenset(digests)
+
+
+KNOWN_PUBLIC = (
+    known_public(KNOWN_PUBLIC_FILE.read_text(encoding="utf-8")) if KNOWN_PUBLIC_FILE.is_file() else frozenset()
+)
+
+
+def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
+    """The pattern kinds data matches; credentials skip a compiled file and the known-public values."""
+    found: set[str] = set()
+    for kind, pattern in PATTERNS.items():
+        if kind not in CREDENTIALS:
+            if pattern.search(data):
+                found.add(kind)
+        elif not binary and any(
+            hashlib.sha256(m.group()).hexdigest() not in KNOWN_PUBLIC for m in pattern.finditer(data)
+        ):
+            found.add(kind)
+    return found
+
+
 def mask(where: str) -> str:
     """Return where with every pattern's matches replaced by [kind]."""
     data = where.encode("utf-8", "surrogateescape")
@@ -111,16 +157,17 @@ def mask(where: str) -> str:
 
 def scan_bytes(where: str, data: bytes) -> list[Finding]:
     """One finding per pattern that matches data."""
-    return [Finding(mask(where), kind) for kind, pattern in PATTERNS.items() if pattern.search(data)]
+    found = _kinds(data)
+    return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
 
-def scan_stream(where: str, stream: IO[bytes]) -> list[Finding]:
+def scan_stream(where: str, stream: IO[bytes], *, binary: bool = False) -> list[Finding]:
     """scan_bytes over a stream, a chunk at a time with the end of the chunk before; each pattern reported once."""
     found: set[str] = set()
     tail = b""
     while chunk := stream.read(CHUNK):
         window = tail + chunk
-        found.update(kind for kind, pattern in PATTERNS.items() if pattern.search(window))
+        found.update(_kinds(window, binary=binary))
         tail = window[-OVERLAP:]
     return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
@@ -156,7 +203,7 @@ def scan_member(where: str, size: int, handle: IO[bytes], depth: int) -> Iterato
                     with archive.open(info) as member:
                         yield from scan_member(f"{where}!/{info.filename}", info.file_size, member, depth + 1)
     else:
-        yield from scan_stream(where, stream)
+        yield from scan_stream(where, stream, binary=head.startswith(ELF_MAGIC))
 
 
 def scan_tar(stream: IO[bytes] | gzip.GzipFile, prefix: str = "", depth: int = 0) -> Iterator[Finding]:

@@ -29,7 +29,10 @@ licences forbid redistributing them). The check runs before anything is public:
 The scan's public patterns are in `tools/scan.py`. The owner's own names, paths and addresses can't be written in a public
 file, so they come from the owner's public-repo-guard rules (kept in homelab): on the workstation from
 `~/.config/hk/public-repo-guard.patterns`, in CI from the `SCAN_PATTERNS` repository secret, which a push to the registry
-requires. Findings name the pattern and the place, never the text found. The registry cache (`<image>:buildcache`) holds
+requires. Findings name the pattern and the place, never the text found. The credential patterns
+match real secrets, not code that handles them (a private key needs its body; AWS's documented example keys don't count),
+skip compiled libraries (which carry published self-test keys), and skip a credential upstream publishes on purpose
+once it is listed, by hash, in `tools/known-public.txt`. The registry cache (`<image>:buildcache`) holds
 every build stage, which the scan does not read, so the packages stay private.
 
 **Before your first commit,** run `mise run setup`: it installs the tools and the git hooks.
