@@ -1,0 +1,27 @@
+# Raon-OpenTTS 1B inference (krafton-ai/Raon-OpenTTS @ 0dd2840): what its pyproject and the inference import chain
+# (f5_tts.infer.utils_infer -> f5_tts.model, which imports the trainer and dataset modules) need. torch and torchaudio
+# come from the base image (pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime). Compiled into requirements.lock with
+#   uv pip compile --python-version 3.11 --python-platform x86_64-manylinux_2_28 requirements.in -o requirements.lock
+torch==2.7.1
+torchaudio==2.7.1
+accelerate
+hydra-core
+omegaconf
+datasets
+ema-pytorch
+tqdm
+soundfile
+numpy>=2
+jieba
+pypinyin
+transformers<5
+einops
+x-transformers>=2
+safetensors
+pydub
+librosa
+torchdiffeq
+matplotlib
+pyarrow
+wandb
+huggingface_hub
