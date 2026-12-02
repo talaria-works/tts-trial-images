@@ -145,7 +145,7 @@ def load_private(text: str) -> bool:
         if scope in {"*", REPOSITORY}:
             PATTERNS[f"private {name}"] = re.compile(expr.encode(), re.IGNORECASE)
             # a (?#...) comment may hold any character, an alternation's bar too: such a rule is always searched
-            literals = [None] if "(?#" in expr else [required_literal(branch) for branch in rule_branches(expr)]
+            literals = [None] if "(?#" in expr else [_branch_literal(branch) for branch in rule_branches(expr)]
             PREFILTERS[f"private {name}"] = None if None in literals else [lit for lit in literals if lit]
             added = True
     return added
@@ -154,15 +154,16 @@ def load_private(text: str) -> bool:
 def rule_branches(expr: str) -> list[str]:
     """A regex's top-level alternatives (a|b|c), split outside groups, classes and escapes."""
     branches: list[str] = []
-    depth, start, i, in_class = 0, 0, 0, False
+    depth, start, i, in_class, class_start = 0, 0, 0, False, -1
     while i < len(expr):
         c = expr[i]
         if c == "\\":
             i += 1
         elif in_class:
-            in_class = c != "]"
+            in_class = c != "]" or i == class_start
         elif c == "[":
             in_class = True
+            class_start = i + 2 if expr.startswith("[^", i) else i + 1  # a "]" here is a literal
         elif c == "(":
             depth += 1
         elif c == ")":
@@ -172,6 +173,15 @@ def rule_branches(expr: str) -> list[str]:
             start = i + 1
         i += 1
     return [*branches, expr[start:]]
+
+
+def _branch_literal(branch: str) -> bytes | None:
+    """required_literal, or None when the split went wrong and the branch is not a regex of its own."""
+    try:
+        re.compile(branch)
+    except re.error:
+        return None
+    return required_literal(branch)
 
 
 def required_literal(branch: str) -> bytes | None:
@@ -246,17 +256,20 @@ def _key_body(after: bytes) -> int:
     Blank, punctuation-only and prefix-only lines ("INFO: ", a timestamp) and PEM header lines (Proc-Type, DEK-Info
     and RFC 1421's others) are passed over; the body ends at the first other line without such a run.
     """
-    count = 0
+    count = letters = 0
     for line in _key_text(after).split(b"\n"):
         runs = KEY_RUN_RE.findall(line)
-        body = sum(len(run) for run in runs if KEY_MIXED.search(run))
+        # a line with a run holding a digit, + or / is base64, not identifiers: all its runs count
+        body = sum(len(run) for run in runs) if any(KEY_MIXED.search(run) for run in runs) else 0
         if body and body * 3 > len(KEY_ALNUM.findall(line)) * 2 and not KEY_ELLIPSIS.search(line):
-            count += body
+            count += body + letters
+            letters = 0
         elif runs and KEY_RUN_RE.fullmatch(line.strip(b" \t\"',;+>#|-")):
-            continue  # a body line that happens to have no digit, + or /
+            # a body line that happens to have no digit, + or /: it counts once a line with one shows this is a body
+            letters += sum(len(run) for run in runs)
         elif KEY_PEM_HEADER.search(line) is None and KEY_WORDS.search(KEY_LABEL.sub(b"", line)):
             break
-    return count
+    return count + letters if count else 0
 
 
 def _has_private_key(data: bytes) -> bool:

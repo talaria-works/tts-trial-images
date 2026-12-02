@@ -408,3 +408,23 @@ def test_a_rule_with_a_comment_is_always_searched() -> None:
     scan.load_private("text * commented abc(?#x|y)def\n")
     assert scan.PREFILTERS["private commented"] is None
     assert [f.kind for f in scan.scan_bytes("f", b"..ABCDEF..")] == ["private commented"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # 64 base64 characters at 16 columns, two lines of letters only (a real key's body can wrap so)
+        b"MC4CAQAwBQYDK2Vw\nBCIEIabcdefghijk\nlmnopqrstuvwxyzA\nBCDEFGHIJKLMNOPq\n",
+        b"abcdefghijklmnop\nqrstuvwxyzABCDEF\nMC4CAQAwBQYDK2Vw\nBCIEI0123456789a\n",
+    ],
+)
+def test_letter_only_body_lines_count_once_the_body_is_a_key(body: bytes) -> None:
+    pem = BEGIN + b"PRIVATE KEY-----\n" + body + b"-----END " + b"PRIVATE KEY-----\n"
+    assert _found(_tar({"opt/id": pem})) == ["/opt/id: private key"]
+
+
+def test_a_class_starting_with_a_bracket_splits_right() -> None:
+    assert scan.rule_branches("abc[](|]def|secret") == ["abc[](|]def", "secret"]
+    assert scan.rule_branches("x[^]|]y|z") == ["x[^]|]y", "z"]
+    scan.load_private("text * example abc[](|]def|secret\n")
+    assert [f.kind for f in scan.scan_bytes("f", b"a secret here")] == ["private example"]
