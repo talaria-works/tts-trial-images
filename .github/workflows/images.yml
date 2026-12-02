@@ -1,5 +1,5 @@
-# Builds the images whose content tag the registry lacks (tools/tags.py plan), one job per image (build-one.yml), each
-# scanned before any push. Pull requests build without pushing; main publishes (the only job with packages: write); the
+# Builds the images whose content tag the registry lacks (tools/tags.py plan), one job per image (the build-image action),
+# each scanned before any push. Pull requests build without pushing; main publishes (the only job with packages: write); the
 # weekly run rebuilds every image without pushing, to catch an upstream that moved or vanished. "images" is the one
 # required check, whatever the models are.
 name: images
@@ -26,6 +26,11 @@ on:
         default: false
 
 permissions: {}
+
+env:
+  # The BuildKit that builds every image, pinned (its built-in Dockerfile frontend parses the recipes).
+  # renovate: datasource=docker depName=moby/buildkit
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -73,12 +78,18 @@ jobs:
     permissions:
       contents: read # check out the repository
       packages: read # pull the registry cache
-    uses: $/.github/workflows/build-one.yml
-    with:
-      target: ${{ matrix.target }}
-      free-disk: ${{ matrix.free_disk }}
-    secrets:
-      scan-patterns: ${{ secrets.SCAN_PATTERNS }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/build-image
+        with:
+          target: ${{ matrix.target }}
+          free-disk: ${{ matrix.free_disk }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          scan-patterns: ${{ secrets.SCAN_PATTERNS }}
 
   publish:
     name: build (${{ matrix.target }})
@@ -91,13 +102,19 @@ jobs:
     permissions:
       contents: read # check out the repository
       packages: write # push the image and its registry cache
-    uses: $/.github/workflows/build-one.yml
-    with:
-      target: ${{ matrix.target }}
-      free-disk: ${{ matrix.free_disk }}
-      push: true
-    secrets:
-      scan-patterns: ${{ secrets.SCAN_PATTERNS }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/build-image
+        with:
+          target: ${{ matrix.target }}
+          free-disk: ${{ matrix.free_disk }}
+          push: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+          scan-patterns: ${{ secrets.SCAN_PATTERNS }}
 
   images:
     name: images
