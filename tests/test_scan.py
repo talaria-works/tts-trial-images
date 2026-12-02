@@ -31,6 +31,7 @@ PRIVATE = (
 def _patterns(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Each test starts from the public patterns and no private source, and then loads its own."""
     monkeypatch.setattr(scan, "PATTERNS", dict(scan.PATTERNS))
+    monkeypatch.setattr(scan, "PREFILTERS", {})
     monkeypatch.delenv("SCAN_PATTERNS", raising=False)
     monkeypatch.delenv("SCAN_PATTERNS_FILE", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-config"))
@@ -339,3 +340,47 @@ def test_a_key_header_without_a_body_is_not_a_key(data: bytes) -> None:
 )
 def test_a_token_after_an_escape_is_found(data: bytes) -> None:
     assert _found(_tar({"opt/app.json": data})) == ["/opt/app.json: GitHub token"]
+
+
+@pytest.mark.parametrize(
+    ("branch", "literal"),
+    [
+        (r"\bnas\.example-home\.lan\b", b"nas.example-home.lan"),
+        ("/srv/Data/Shared", b"/srv/data/shared"),
+        (r"abc[0-9]+", b"abc"),
+        (r"abcd?e", b"abc"),
+        (r"abc+d", b"abc"),
+        (r"ab?c", None),
+        (r"\d+abc", None),
+        (r"(?i)abc", None),
+        (r"(abc|def)", None),
+    ],
+)
+def test_a_rule_branch_gives_the_literal_every_match_starts_with(branch: str, literal: bytes | None) -> None:
+    assert scan.required_literal(branch) == literal
+
+
+def test_a_rule_splits_into_its_top_level_alternatives() -> None:
+    assert scan.rule_branches(r"a|(b|c)|[|]d|e\|f") == ["a", "(b|c)", "[|]d", r"e\|f"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"mounted from NAS.Example-Home.LAN today",
+        b"see D:\\Share\\Owner-X\\notes",
+        b"in the dataset: example-home",
+        b"backup-07 on host9",
+        b"plain text with nothing private",
+    ],
+)
+def test_the_literal_prefilter_changes_no_result(data: bytes) -> None:
+    rules = (
+        "text * host \\bnas\\.example-home\\.lan\\b\n"
+        "text * user d:\\\\share\\\\owner-x|/home/owner-x\n"
+        "text * backup \\bbackup-\\d+\\b\n"
+        "text * any \\w+9\\b\n"
+    )
+    scan.load_private(rules)
+    plain = {kind for kind, pattern in scan.PATTERNS.items() if kind.startswith("private") and pattern.search(data)}
+    assert {f.kind for f in scan.scan_bytes("f", data) if f.kind.startswith("private")} == plain

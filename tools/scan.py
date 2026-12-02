@@ -58,6 +58,10 @@ PATTERNS: dict[str, re.Pattern[bytes]] = {
     # the header only: _has_private_key decides whether a key body follows it
     "private key": re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 }
+# Per private pattern, literals one of which any match holds (lowercased), or None when a branch has none: data whose
+# lowercased text holds none of them is not searched (see required_literal).
+PREFILTERS: dict[str, list[bytes] | None] = {}
+MIN_LITERAL = 3
 CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "private key"})
 # Tokens are specific enough to list one by its hash; a private key's match (header and first body characters) is shared
 # by every key of its kind (every unencrypted OpenSSH key begins alike), so a key can never be listed.
@@ -136,8 +140,61 @@ def load_private(text: str) -> bool:
         _, scope, name, expr = fields
         if scope in {"*", REPOSITORY}:
             PATTERNS[f"private {name}"] = re.compile(expr.encode(), re.IGNORECASE)
+            literals = [required_literal(branch) for branch in rule_branches(expr)]
+            PREFILTERS[f"private {name}"] = None if None in literals else [lit for lit in literals if lit]
             added = True
     return added
+
+
+def rule_branches(expr: str) -> list[str]:
+    """A regex's top-level alternatives (a|b|c), split outside groups, classes and escapes."""
+    branches: list[str] = []
+    depth, start, i, in_class = 0, 0, 0, False
+    while i < len(expr):
+        c = expr[i]
+        if c == "\\":
+            i += 1
+        elif in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif c == "|" and depth == 0:
+            branches.append(expr[start:i])
+            start = i + 1
+        i += 1
+    return [*branches, expr[start:]]
+
+
+def required_literal(branch: str) -> bytes | None:
+    """The literal every match of a regex branch starts with (lowercased, a leading word boundary skipped), or None.
+
+    A rule matched case-insensitively and starting with a letter makes re try every byte, about 15 times slower than
+    a substring search; scanning only data whose lowercased text holds this literal keeps a 30 GB image scan short.
+    """
+    text = branch.removeprefix("\\b")
+    out: list[str] = []
+    i = 0
+    while i < len(text) and not text.startswith("(?", i):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text) and not text[i + 1].isalnum():
+            char, step = text[i + 1], 2
+        elif c == "\\" or c in ".^$*+?{}[]|()":
+            break
+        else:
+            char, step = c, 1
+        after = text[i + step : i + step + 1]
+        if after and after in "*?{":
+            break
+        out.append(char)
+        if after == "+":
+            break
+        i += step
+    literal = "".join(out)
+    return literal.lower().encode() if len(literal) >= MIN_LITERAL else None
 
 
 def known_public(text: str) -> frozenset[str]:
@@ -209,7 +266,11 @@ def _token_starts(data: bytes, start: int) -> bool:
 def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
     """The pattern kinds data matches; a private key in a compiled file and a known-public token are skipped."""
     found: set[str] = set()
+    lowered = data.lower() if PREFILTERS else b""
     for kind, pattern in PATTERNS.items():
+        literals = PREFILTERS.get(kind)
+        if literals is not None and not any(literal in lowered for literal in literals):
+            continue
         if kind == "private key":
             hit = not binary and _has_private_key(data)
         elif kind in CREDENTIALS:
