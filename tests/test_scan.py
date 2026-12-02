@@ -18,6 +18,8 @@ from tools import scan
 if TYPE_CHECKING:
     from pathlib import Path
 
+HOME = scan.private_kind("home")  # the kinds PRIVATE's rules report
+HOST = scan.private_kind("host")
 BEGIN = b"-----BEGIN "  # kept apart from "PRIVATE KEY" so that gitleaks reads no key here
 
 # Stand-ins for the owner's private values, which no file here may spell out.
@@ -83,7 +85,7 @@ def test_each_pattern_is_found_and_only_its_kind_is_printed(data: bytes, kind: s
 def test_a_private_match_in_a_name_is_masked() -> None:
     scan.load_private(PRIVATE)
     out = _found(_tar({"home/owner-x/notes.txt": b"clean"}, links={"opt/link": "/home/owner-x/x"}))
-    assert out == ["[private home]/notes.txt (name): private home", "/opt/link (link): private home"]
+    assert out == [f"[{HOME}]/notes.txt (name): {HOME}", f"/opt/link (link): {HOME}"]
     assert all("owner-x" not in line for line in out)
 
 
@@ -93,7 +95,7 @@ def test_private_patterns_load_from_the_config_file(tmp_path: Path, monkeypatch:
     config.write_text(PRIVATE)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     assert scan.load_private(scan.private_patterns())
-    assert [f.kind for f in scan.scan_bytes("/f", b"mounted at NAS.example-home.lan")] == ["private host"]
+    assert [f.kind for f in scan.scan_bytes("/f", b"mounted at NAS.example-home.lan")] == [HOST]
     assert scan.scan_bytes("/f", b"a not-ours rule for another repository") == []
 
 
@@ -107,7 +109,7 @@ def test_a_file_a_later_layer_deletes_is_still_found() -> None:
     upper = _tar({"opt/app/.wh.config.ini": b""})
     saved = _tar({"blobs/sha256/aaaa": lower, "blobs/sha256/bbbb": upper, "index.json": b"{}"})
     scan.load_private(PRIVATE)
-    assert _found(saved) == ["/blobs/sha256/aaaa!/opt/app/config.ini: private home"]
+    assert _found(saved) == [f"/blobs/sha256/aaaa!/opt/app/config.ini: {HOME}"]
 
 
 def test_archives_inside_a_layer_are_opened() -> None:
@@ -197,34 +199,56 @@ def test_code_that_handles_credentials_is_not_a_credential(data: bytes) -> None:
     assert _found(_tar({"usr/lib/python3/dist-packages/pkg/mod.py": data})) == []
 
 
-def test_a_compiled_file_skips_private_keys_and_rules_only() -> None:
-    """ELF is told by its magic bytes, whatever the file is called."""
+def _elf(payload: bytes) -> bytes:
+    """A valid ELF64 little-endian shared-object header, then payload."""
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header = ident + (3).to_bytes(2, "little") + (0x3E).to_bytes(2, "little") + (1).to_bytes(4, "little")
+    header += bytes(52 - len(header)) + (64).to_bytes(2, "little")
+    return header + bytes(64 - len(header)) + payload
+
+
+def test_a_compiled_file_skips_keys_and_non_path_private_rules() -> None:
+    """ELF is told by a valid header, whatever the file is called; path rules still read it."""
     scan.load_private(PRIVATE)
-    elf = b"\x7fELF\x02\x01\x01\x00"
     token = b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
     files = {
-        "usr/lib/libtls.so": elf + _keygen("ed25519"),
-        "usr/lib/libhost.so": elf + b" nas.example-home.lan ",
-        "opt/tool.txt": elf + b" /home/owner-x/src ",  # ELF despite its name
-        "usr/bin/tool": elf + b" " + token,
-        "usr/bin/paths": elf + b" /mnt/c/" + b"Users/x ",
+        "usr/lib/libtls.so": _elf(_keygen("ed25519")),
+        "usr/lib/libhost.so": _elf(b" nas.example-home.lan "),
+        "opt/tool.txt": _elf(b" nas.example-home.lan "),  # ELF despite its name
+        "usr/lib/libhome.so": _elf(b" /home/owner-x/src/build "),  # a path rule: compiled-in home paths are found
+        "usr/bin/tool": _elf(b" " + token),
+        "usr/bin/paths": _elf(b" /mnt/c/" + b"Users/x "),
     }
-    assert sorted(_found(_tar(files))) == ["/usr/bin/paths: personal path", "/usr/bin/tool: GitHub token"]
+    assert sorted(_found(_tar(files))) == [
+        "/usr/bin/paths: personal path",
+        "/usr/bin/tool: GitHub token",
+        f"/usr/lib/libhome.so: {HOME}",
+    ]
+
+
+def test_the_elf_magic_alone_is_not_elf() -> None:
+    """A text file that starts with the ELF magic is read by every rule (no bypass by a 4-byte prefix)."""
+    scan.load_private(PRIVATE)
+    fake = b"\x7fELF then text: nas.example-home.lan\n" + _keygen("ed25519")
+    assert sorted(_found(_tar({"opt/notes": fake}))) == sorted([f"/opt/notes: {HOST}", "/opt/notes: private key"])
+    assert scan.is_elf(_elf(b""))
+    assert not scan.is_elf(b"\x7fELF" + bytes(60))
+    assert not scan.is_elf(_elf(b"")[:63])
 
 
 def test_a_private_rule_still_reads_text_names_and_the_image_config() -> None:
     scan.load_private(PRIVATE)
     files = {
         "etc/hosts": b"10.0.0.2 nas.example-home.lan\n",
-        "home/owner-x/lib.so": b"\x7fELF\x02\x01\x01\x00",
+        "home/owner-x/lib.so": _elf(b""),
         "blobs/sha256/" + "a" * 64: b'{"config": {"Env": ["NAS=nas.example-home.lan"]}}',
         "usr/lib/notelf.so": b"not ELF: nas.example-home.lan",
     }
     assert sorted(_found(_tar(files))) == [
-        "/blobs/sha256/" + "a" * 64 + ": private host",
-        "/etc/hosts: private host",
-        "/usr/lib/notelf.so: private host",
-        "[private home]/lib.so (name): private home",
+        "/blobs/sha256/" + "a" * 64 + f": {HOST}",
+        f"/etc/hosts: {HOST}",
+        f"/usr/lib/notelf.so: {HOST}",
+        f"[{HOME}]/lib.so (name): {HOME}",
     ]
     assert _found(_tar({"etc/key.pem": _keygen("ed25519")})) == ["/etc/key.pem: private key"]
 
@@ -425,8 +449,8 @@ def test_the_literal_prefilter_changes_no_result(data: bytes) -> None:
 
 def test_a_rule_with_a_comment_is_always_searched() -> None:
     scan.load_private("text * commented abc(?#x|y)def\n")
-    assert scan.PREFILTERS["private commented"] is None
-    assert [f.kind for f in scan.scan_bytes("f", b"..ABCDEF..")] == ["private commented"]
+    assert scan.PREFILTERS[scan.private_kind("commented")] is None
+    assert [f.kind for f in scan.scan_bytes("f", b"..ABCDEF..")] == [scan.private_kind("commented")]
 
 
 @pytest.mark.parametrize(
@@ -446,4 +470,23 @@ def test_a_class_starting_with_a_bracket_splits_right() -> None:
     assert scan.rule_branches("abc[](|]def|secret") == ["abc[](|]def", "secret"]
     assert scan.rule_branches("x[^]|]y|z") == ["x[^]|]y", "z"]
     scan.load_private("text * example abc[](|]def|secret\n")
-    assert [f.kind for f in scan.scan_bytes("f", b"a secret here")] == ["private example"]
+    assert [f.kind for f in scan.scan_bytes("f", b"a secret here")] == [scan.private_kind("example")]
+
+
+def test_no_output_names_a_private_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A rule's name is private: findings, masks and the summary give only its id."""
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SCAN_PATTERNS", "text * zebra-quokka-name \\bwidgetron\\b\n")
+    (root / "widgetron.txt").write_text("runs on widgetron\n")
+    _commit(root, "add widgetron notes")
+    assert scan.main(["tree"]) == 1
+    assert scan.main(["history"]) == 1
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert scan.private_kind("zebra-quokka-name") in text
+    assert "zebra" not in text
+    assert "quokka" not in text
+    assert "widgetron" not in text

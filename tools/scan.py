@@ -6,16 +6,19 @@ public repository are public, so no finding prints the text it found.
 Patterns: PATTERNS below (tokens, keys, Windows user paths, agent scratch folders), and the private patterns, which a
 public file must not spell out. Those are the owner's public-repo-guard rules (homelab keeps the list): one rule a line,
 "<kind> <scope> <name> <regex>" (kind text or path; scope * or owner/repo; blank lines and # comments skipped), matched
-case-insensitively; this repository takes the rules whose scope is * or REPOSITORY. They come from the env SCAN_PATTERNS
-(CI, a repository secret), else the file SCAN_PATTERNS_FILE names, else $XDG_CONFIG_HOME/hk/public-repo-guard.patterns.
+case-insensitively; this repository takes the rules whose scope is * or REPOSITORY. They come from the env
+SCAN_PATTERNS (CI, a repository secret), else the file SCAN_PATTERNS_FILE names, else
+$XDG_CONFIG_HOME/hk/public-repo-guard.patterns. A rule's name is private too, so a finding names it "private rule
+<id>", the id being the first 8 hex digits of the name's SHA-256 (private_kind).
 Model weights (a weights extension over WEIGHTS_MIN_BYTES) are findings too: the images never carry weights.
 
 The credential patterns (CREDENTIALS) have the shape of a real secret, not of code that handles one: a private key needs
 KEY_MIN_BASE64 characters of key body after its header however the key is wrapped, quoted, escaped or indented (see
-_key_body), and AWS's documented example keys (ending EXAMPLE) are not keys. They skip compiled ELF files, whose
-libraries carry their own published self-test keys (GnuTLS, libssh); every other pattern still reads them. A credential
-that upstream publishes on purpose (a public CI sandbox's token) is listed in KNOWN_PUBLIC by the SHA-256 of the matched
-text, never the text, with where it comes from; only a credential kind can be listed there.
+_key_body), and AWS's documented example keys (ending EXAMPLE) are not keys. A compiled file (a valid ELF header, see
+is_elf) skips the private key check, as its libraries carry published self-test keys (GnuTLS, libssh), and the
+private rules that aren't paths, whose short names and IP shapes occur there by chance; personal paths, path rules and
+tokens still read it. A token that upstream publishes on purpose (a public CI sandbox's) is listed in KNOWN_PUBLIC by
+the SHA-256 of the matched text, never the text, with the upstream file's URL; only a token kind can be listed.
 
     python -m tools.scan image IMAGE     every layer of a local image (docker save), its config and history included
     python -m tools.scan staged          the staged files (the pre-commit hook)
@@ -62,12 +65,17 @@ PATTERNS: dict[str, re.Pattern[bytes]] = {
 # lowercased text holds none of them is not searched (see required_literal).
 PREFILTERS: dict[str, list[bytes] | None] = {}
 MIN_LITERAL = 3
+# Private rules that match a path (a "/" or an escaped "\\" in the regex): they read compiled files too, where a
+# workstation's home path can be compiled in; the other private rules skip them (see _kinds).
+PATH_RULES: set[str] = set()
 CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "private key"})
 # Tokens are specific enough to list one by its hash; a private key's match (header and first body characters) is shared
 # by every key of its kind (every unencrypted OpenSSH key begins alike), so a key can never be listed.
 LISTABLE = CREDENTIALS - {"private key"}
 KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
 ELF_MAGIC = b"\x7fELF"
+ELF_HEADER = 64  # bytes read to check an ELF header (an ELF64 header's size)
+ELF_TYPES = 4  # e_type: relocatable, executable, shared object, core
 WORD = re.compile(rb"\w")
 # Before a token, these end the word before it as a space would: an escaped line break or tab, a URL-encoded byte, a
 # JSON-escaped character.
@@ -131,7 +139,7 @@ def private_patterns() -> str:
 
 
 def load_private(text: str) -> bool:
-    """Add this repository's guard rules in text as patterns, each named "private <name>"; False if there are none."""
+    """Add this repository's guard rules in text as patterns, each "private rule <id>"; False if there are none."""
     added = False
     for raw in text.splitlines():
         line = raw.strip()
@@ -143,12 +151,20 @@ def load_private(text: str) -> bool:
             raise ValueError(msg)
         _, scope, name, expr = fields
         if scope in {"*", REPOSITORY}:
-            PATTERNS[f"private {name}"] = re.compile(expr.encode(), re.IGNORECASE)
+            kind = private_kind(name)
+            PATTERNS[kind] = re.compile(expr.encode(), re.IGNORECASE)
+            if "/" in expr or "\\\\" in expr:
+                PATH_RULES.add(kind)
             # a (?#...) comment may hold any character, an alternation's bar too: such a rule is always searched
             literals = [None] if "(?#" in expr else [_branch_literal(branch) for branch in rule_branches(expr)]
-            PREFILTERS[f"private {name}"] = None if None in literals else [lit for lit in literals if lit]
+            PREFILTERS[kind] = None if None in literals else [lit for lit in literals if lit]
             added = True
     return added
+
+
+def private_kind(name: str) -> str:
+    """A private rule's kind in findings: an id from its name's hash, as the names are private too."""
+    return "private rule " + hashlib.sha256(name.encode()).hexdigest()[:8]
 
 
 def rule_branches(expr: str) -> list[str]:
@@ -290,8 +306,9 @@ def _token_starts(data: bytes, start: int) -> bool:
 def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
     """The pattern kinds data matches.
 
-    A compiled (ELF) file skips the private key check and the private rules, whose short names and IP shapes occur by
-    chance in binary code; the personal paths and tokens are still searched there, and a file's name always is.
+    A compiled (ELF) file skips the private key check and the private rules that aren't paths, whose short names and IP
+    shapes occur by chance in binary code; personal paths, path rules and tokens are still searched there, and a
+    file's name always is.
     """
     found: set[str] = set()
     lowered = data.lower() if PREFILTERS else b""
@@ -299,7 +316,7 @@ def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
         literals = PREFILTERS.get(kind)
         if literals is not None and not any(literal in lowered for literal in literals):
             continue
-        if binary and kind.startswith("private ") and kind != "private key":
+        if binary and kind.startswith("private rule ") and kind not in PATH_RULES:
             continue  # the guard's rules are for text: in compiled code short names and IP shapes occur by chance
         if kind == "private key":
             hit = not binary and _has_private_key(data)
@@ -352,6 +369,20 @@ def _peek(handle: IO[bytes]) -> tuple[bytes, IO[bytes]]:
     return data[:512], io.BytesIO(data)
 
 
+def is_elf(head: bytes) -> bool:
+    """Whether a file's first bytes are a valid ELF header, not merely the magic followed by anything."""
+    if len(head) < ELF_HEADER or not head.startswith(ELF_MAGIC):
+        return False
+    elf_class, data, version = head[4], head[5], head[6]
+    if elf_class not in {1, 2} or data not in {1, 2} or version != 1:
+        return False
+    order = "little" if data == 1 else "big"
+    e_type = int.from_bytes(head[16:18], order)
+    ehsize_at = 40 if elf_class == 1 else 52
+    e_ehsize = int.from_bytes(head[ehsize_at : ehsize_at + 2], order)
+    return 1 <= e_type <= ELF_TYPES and e_ehsize == (52 if elf_class == 1 else 64)
+
+
 def scan_member(where: str, size: int, handle: IO[bytes], depth: int) -> Iterator[Finding]:
     """A file's bytes; a tar, gzip or zip inside it is opened and scanned too, down to MAX_DEPTH."""
     lower = where.lower()
@@ -371,7 +402,7 @@ def scan_member(where: str, size: int, handle: IO[bytes], depth: int) -> Iterato
                     with archive.open(info) as member:
                         yield from scan_member(f"{where}!/{info.filename}", info.file_size, member, depth + 1)
     else:
-        yield from scan_stream(where, stream, binary=head.startswith(ELF_MAGIC))
+        yield from scan_stream(where, stream, binary=is_elf(head))
 
 
 def scan_tar(stream: IO[bytes] | gzip.GzipFile, prefix: str = "", depth: int = 0) -> Iterator[Finding]:

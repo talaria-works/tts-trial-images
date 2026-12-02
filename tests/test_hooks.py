@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tools import scan
+
 REPO = Path(__file__).resolve().parent.parent
 # A stand-in guard rule and the value it matches: no file here may hold the owner's real ones.
 RULES = "text * host \\bnas\\.example-home\\.lan\\b\n"
@@ -47,7 +49,7 @@ def _pre_commit(root: Path, text: str) -> subprocess.CompletedProcess[str]:
 def test_a_staged_private_value_fails_the_pre_commit_hook(clone: Path) -> None:
     done = _pre_commit(clone, "The cache lives on nas.example-home.lan.\n")
     assert done.returncode != 0
-    assert "notes.md: private host" in done.stdout + done.stderr
+    assert f"notes.md: {scan.private_kind('host')}" in done.stdout + done.stderr
     assert "nas.example-home" not in done.stdout + done.stderr
 
 
