@@ -490,3 +490,50 @@ def test_no_output_names_a_private_rule(
     assert "zebra" not in text
     assert "quokka" not in text
     assert "widgetron" not in text
+
+
+def _save(layer_files: dict[str, bytes], config: bytes) -> bytes:
+    """A docker save stream: a config blob and one layer blob (a tar of the layer's files)."""
+    return _tar(
+        {"blobs/sha256/" + "c" * 64: config, "blobs/sha256/" + "d" * 64: _tar(layer_files), "index.json": b"{}"}
+    )
+
+
+def test_an_image_reads_private_rules_only_in_its_owned_paths() -> None:
+    scan.load_private(PRIVATE)
+    token = b"ghp_" + b"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    layer = {
+        "opt/folivox/src/notes.txt": b"host nas.example-home.lan",  # owned: found
+        "opt/folivox-other/notes.txt": b"host nas.example-home.lan",  # a sibling, not inside: not read
+        "usr/lib/python3/dist-packages/req/utils.py": b"e.g. nas.example-home.lan",  # upstream: not read
+        "usr/share/doc/nas.example-home.lan.txt": b"",  # a name, anywhere: found
+        "usr/lib/python3/dist-packages/leak.py": b"T = '" + token + b"'",  # public patterns read everything
+        "opt/audiocpp/bin/server": _elf(b" /home/owner-x/build "),  # a path rule in an owned binary: found
+        "opt/audiocpp/bin/tool": _elf(b" nas.example-home.lan "),  # a non-path rule in a binary: skipped
+    }
+    config = b'{"config": {"Env": ["HOST=nas.example-home.lan"]}, "history": []}'
+    scope = scan.Scope(layers=("/opt/folivox", "/opt/audiocpp"))
+    found = list(scan.scan_tar(io.BytesIO(_save(layer, config)), "img", 0, scope))
+    layer_at = "img/blobs/sha256/" + "d" * 64 + "!"
+    assert sorted(str(f) for f in found) == sorted(
+        [
+            "img/blobs/sha256/" + "c" * 64 + f": {HOST}",
+            f"{layer_at}/opt/folivox/src/notes.txt: {HOST}",
+            f"{layer_at}/usr/share/doc/[{HOST}].txt (name): {HOST}",
+            f"{layer_at}/usr/lib/python3/dist-packages/leak.py: GitHub token",
+            f"{layer_at}/opt/audiocpp/bin/server: {HOME}",
+        ]
+    )
+
+
+@pytest.mark.parametrize("labels", [None, {}, {scan.OWNED_LABEL: ""}, {scan.OWNED_LABEL: "/opt/a relative/b"}])
+def test_an_image_without_owned_paths_is_refused(labels: dict[str, str] | None) -> None:
+    with pytest.raises(scan.ScanError, match="owned-paths"):
+        scan.owned_paths(labels)
+
+
+def test_owned_paths_are_read_from_the_label() -> None:
+    assert scan.owned_paths({scan.OWNED_LABEL: "/opt/a  /opt/b"}) == ("/opt/a", "/opt/b")
+    assert scan.is_owned("/opt/a/x", ("/opt/a",))
+    assert scan.is_owned("/opt/a", ("/opt/a/",))
+    assert not scan.is_owned("/opt/ab/x", ("/opt/a",))

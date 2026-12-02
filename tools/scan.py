@@ -36,6 +36,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -44,7 +45,7 @@ import tarfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -73,6 +74,8 @@ CREDENTIALS = frozenset({"GitHub token", "Hugging Face token", "AWS key", "priva
 # by every key of its kind (every unencrypted OpenSSH key begins alike), so a key can never be listed.
 LISTABLE = CREDENTIALS - {"private key"}
 KNOWN_PUBLIC_FILE = Path(__file__).with_name("known-public.txt")
+# A published image's label naming, space-separated, the paths the owner controls (models/<name>/model.hcl)
+OWNED_LABEL = "tts-trial-images.owned-paths"
 ELF_MAGIC = b"\x7fELF"
 ELF_HEADER = 64  # bytes read to check an ELF header (an ELF64 header's size)
 ELF_TYPES = 4  # e_type: relocatable, executable, shared object, core
@@ -113,6 +116,23 @@ CHUNK = 1 << 20
 OVERLAP = KEY_WINDOW  # longer than any match, so a match split across two chunks is still found whole
 TAR_MAGIC_OFFSET = 257
 GZIP_MAGIC = b"\x1f\x8b"
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Which patterns read a file's bytes.
+
+    private: whether the private rules do. owned: in an image layer, the only paths whose files they read. layers: the
+    owned paths to give each tar inside this one (docker save's layers).
+    """
+
+    private: bool = True
+    owned: tuple[str, ...] | None = None
+    layers: tuple[str, ...] | None = None
+
+
+class ScanError(Exception):
+    """A scan that can't be run as asked (exit 2)."""
 
 
 @dataclass(frozen=True)
@@ -303,8 +323,8 @@ def _token_starts(data: bytes, start: int) -> bool:
     return TOKEN_LEAD.search(data, max(0, start - 6), start) is not None
 
 
-def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
-    """The pattern kinds data matches.
+def _kinds(data: bytes, *, binary: bool = False, private: bool = True) -> set[str]:
+    """The pattern kinds data matches; private=False (content outside an image's owned paths) skips the private rules.
 
     A compiled (ELF) file skips the private key check and the private rules that aren't paths, whose short names and IP
     shapes occur by chance in binary code; personal paths, path rules and tokens are still searched there, and a
@@ -316,7 +336,7 @@ def _kinds(data: bytes, *, binary: bool = False) -> set[str]:
         literals = PREFILTERS.get(kind)
         if literals is not None and not any(literal in lowered for literal in literals):
             continue
-        if binary and kind.startswith("private rule ") and kind not in PATH_RULES:
+        if kind.startswith("private rule ") and (not private or (binary and kind not in PATH_RULES)):
             continue  # the guard's rules are for text: in compiled code short names and IP shapes occur by chance
         if kind == "private key":
             hit = not binary and _has_private_key(data)
@@ -346,13 +366,13 @@ def scan_bytes(where: str, data: bytes) -> list[Finding]:
     return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
 
-def scan_stream(where: str, stream: IO[bytes], *, binary: bool = False) -> list[Finding]:
+def scan_stream(where: str, stream: IO[bytes], *, binary: bool = False, private: bool = True) -> list[Finding]:
     """scan_bytes over a stream, a chunk at a time with the end of the chunk before; each pattern reported once."""
     found: set[str] = set()
     tail = b""
     while chunk := stream.read(CHUNK):
         window = tail + chunk
-        found.update(_kinds(window, binary=binary))
+        found.update(_kinds(window, binary=binary, private=private))
         tail = window[-OVERLAP:]
     return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
@@ -383,8 +403,9 @@ def is_elf(head: bytes) -> bool:
     return 1 <= e_type <= ELF_TYPES and e_ehsize == (52 if elf_class == 1 else 64)
 
 
-def scan_member(where: str, size: int, handle: IO[bytes], depth: int) -> Iterator[Finding]:
-    """A file's bytes; a tar, gzip or zip inside it is opened and scanned too, down to MAX_DEPTH."""
+def scan_member(where: str, size: int, handle: IO[bytes], depth: int, scope: Scope | None = None) -> Iterator[Finding]:
+    """A file's bytes; a tar, gzip or zip inside it is opened and scanned too, down to MAX_DEPTH (see Scope)."""
+    scope = scope or Scope()
     lower = where.lower()
     if lower.endswith(WEIGHTS_SUFFIXES) and size >= WEIGHTS_MIN_BYTES:
         yield Finding(mask(where), "model weights")
@@ -392,40 +413,74 @@ def scan_member(where: str, size: int, handle: IO[bytes], depth: int) -> Iterato
     nested = depth < MAX_DEPTH
     if nested and head.startswith(GZIP_MAGIC) and lower.endswith((".tar.gz", ".tgz")):
         with gzip.GzipFile(fileobj=stream) as unzipped:
-            yield from scan_tar(unzipped, f"{where}!", depth + 1)
+            yield from scan_tar(unzipped, f"{where}!", depth + 1, scope)
     elif nested and _is_tar(head):
-        yield from scan_tar(stream, f"{where}!", depth + 1)
+        yield from scan_tar(stream, f"{where}!", depth + 1, scope)
     elif nested and head.startswith(b"PK") and lower.endswith(ARCHIVE_SUFFIXES) and size <= ARCHIVE_MAX_BYTES:
         with zipfile.ZipFile(io.BytesIO(stream.read())) as archive:
             for info in archive.infolist():
                 if not info.is_dir():
                     with archive.open(info) as member:
-                        yield from scan_member(f"{where}!/{info.filename}", info.file_size, member, depth + 1)
+                        inner = Scope(private=scope.private)
+                        yield from scan_member(f"{where}!/{info.filename}", info.file_size, member, depth + 1, inner)
     else:
-        yield from scan_stream(where, stream, binary=is_elf(head))
+        yield from scan_stream(where, stream, binary=is_elf(head), private=scope.private)
 
 
-def scan_tar(stream: IO[bytes] | gzip.GzipFile, prefix: str = "", depth: int = 0) -> Iterator[Finding]:
-    """Every member's name, link target and bytes in a tar stream; a member that is itself a tar is opened too."""
+def is_owned(path: str, owned: tuple[str, ...]) -> bool:
+    """Whether an absolute path is one of the owned paths or inside one."""
+    return any(path.rstrip("/") == root.rstrip("/") or path.startswith(root.rstrip("/") + "/") for root in owned)
+
+
+def scan_tar(
+    stream: IO[bytes] | gzip.GzipFile, prefix: str = "", depth: int = 0, scope: Scope | None = None
+) -> Iterator[Finding]:
+    """Every member's name, link target and bytes in a tar stream; a member that is itself a tar is opened too.
+
+    Names and link targets meet every pattern. A member's bytes meet the private rules when scope.private, and, in a
+    tar with owned paths (an image layer), only when the member is in one.
+    """
+    scope = scope or Scope()
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for member in archive:
-            where = prefix + "/" + member.name.removeprefix("./")
+            rel = "/" + member.name.removeprefix("./").lstrip("/")
+            where = prefix + rel
             yield from scan_bytes(f"{where} (name)", where.encode("utf-8", "surrogateescape"))
             if member.issym() or member.islnk():
                 yield from scan_bytes(f"{where} (link)", member.linkname.encode("utf-8", "surrogateescape"))
             elif member.isfile():
                 handle = archive.extractfile(member)
                 if handle is not None:
-                    yield from scan_member(where, member.size, handle, depth)
+                    private = scope.private and (scope.owned is None or is_owned(rel, scope.owned))
+                    yield from scan_member(
+                        where, member.size, handle, depth, Scope(private=private, owned=scope.layers)
+                    )
+
+
+def owned_paths(labels: dict[str, str] | None) -> tuple[str, ...]:
+    """An image's owned paths, from its OWNED_LABEL: absolute paths, at least one; anything else is an error."""
+    paths = tuple((labels or {}).get(OWNED_LABEL, "").split())
+    if not paths or not all(path.startswith("/") for path in paths):
+        msg = f"the image has no {OWNED_LABEL} label of absolute paths (its model.hcl declares them)"
+        raise ScanError(msg)
+    return paths
 
 
 def scan_image(image: str) -> list[Finding]:
-    """Every layer of a local image as docker save writes it (lower layers' deleted files too), with its config."""
+    """Every layer of a local image as docker save writes it (lower layers' deleted files too), with its config.
+
+    The private rules read the config, the history, every name, and the files in the image's owned paths
+    (OWNED_LABEL): what the owner controls. A third-party package pinned by its digest or hash can't hold the
+    owner's data. Every other pattern reads every file.
+    """
+    inspect = ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image]
+    labels = cast("dict[str, str] | None", json.loads(subprocess.run(inspect, capture_output=True, check=True).stdout))
+    owned = owned_paths(labels)
     with subprocess.Popen(["docker", "image", "save", image], stdout=subprocess.PIPE) as save:
         if save.stdout is None:
             msg = "docker image save gave no stream"
             raise RuntimeError(msg)
-        findings = list(scan_tar(save.stdout, image))
+        findings = list(scan_tar(save.stdout, image, 0, Scope(layers=owned)))
     if save.returncode != 0:
         msg = f"docker image save {image}: exit {save.returncode}"
         raise RuntimeError(msg)
@@ -459,6 +514,20 @@ def scan_log(args: Sequence[str], where: str) -> list[Finding]:
     return scan_stream(where, io.BytesIO(log))
 
 
+def _findings(mode: str, image: str) -> list[Finding]:
+    """The findings of one scan mode."""
+    if mode == "image":
+        return scan_image(image)
+    if mode == "staged":
+        staged = _git(["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"])
+        return scan_paths(_names(staged), staged=True)
+    if mode == "push":
+        return scan_log(["HEAD", "--not", "--remotes"], "unpushed commits")
+    if mode == "tree":
+        return scan_paths(_names(_git(["ls-files", "-z"])), staged=False)
+    return scan_log(["--all"], "history")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one scan; print each finding, masked; exit 1 on any."""
     parser = argparse.ArgumentParser(prog="python -m tools.scan", description=__doc__.splitlines()[0])
@@ -478,17 +547,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write("scan: no private patterns (SCAN_PATTERNS, SCAN_PATTERNS_FILE or the config file)\n")
             return USAGE_EXIT
         sys.stderr.write("scan: no private patterns: the public patterns only\n")
-    if mode == "image":
-        findings = scan_image(args.image)
-    elif mode == "staged":
-        staged = _git(["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"])
-        findings = scan_paths(_names(staged), staged=True)
-    elif mode == "push":
-        findings = scan_log(["HEAD", "--not", "--remotes"], "unpushed commits")
-    elif mode == "tree":
-        findings = scan_paths(_names(_git(["ls-files", "-z"])), staged=False)
-    else:
-        findings = scan_log(["--all"], "history")
+    try:
+        findings = _findings(mode, getattr(args, "image", ""))
+    except ScanError as e:
+        sys.stderr.write(f"scan: {e}\n")
+        return USAGE_EXIT
     for finding in findings:
         sys.stdout.write(f"{finding}\n")
     sys.stdout.write(f"scan {mode}: {'clean' if not findings else f'{len(findings)} findings'}\n")

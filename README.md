@@ -34,7 +34,8 @@ match real secrets, not code that handles them (a private key needs its body; AW
 count). In compiled libraries (a valid ELF header) the key check and the private rules that aren't paths are skipped:
 libraries carry published self-test keys, and short names and IP shapes occur there by chance. Personal paths, path
 rules and tokens are still searched there. A token upstream publishes on purpose is skipped once it is listed, by hash,
-in `tools/known-public.txt`. A private rule's name is private too: findings give only an id from its hash. The registry
+in `tools/known-public.txt`. A private rule's name is private too: findings give only an id from its hash. In an image the private rules read
+only the owned paths each model declares (see "Adding a model"), every file name, and the config and history. The registry
 cache (`<image>:buildcache`) holds every build stage, which the scan does not read, so the packages stay private.
 
 **Before your first commit,** run `mise run setup`: it installs the tools and the git hooks.
@@ -65,7 +66,11 @@ A model is one folder, `models/<name>/`, usually holding one file, `model.hcl`:
 
 `tools/tags.py` refuses an input that can float: a git context without a full commit, an image context without a digest,
 or a base image (a build argument a FROM names) without `@sha256:`. A recipe's new named context is added to
-`named_contexts` in `policy/dockerfile.rego`. A model too big for a runner's free disk (about 87 GB) sets the label
+`named_contexts` in `policy/dockerfile.rego`. Every published target declares the paths in its image that the owner controls, as
+`"tts-trial-images.owned-paths" = "/opt/folivox /opt/qa/bin ..."` in its labels: the build of an owner's fork, Folivox,
+files from this repository. The image scan's private rules read only those paths (with every file name, and the image's
+config and history); third-party packages, pinned by digest or hash, can't hold the owner's data. `tools/tags.py`
+refuses a published target without the label. A model too big for a runner's free disk (about 87 GB) sets the label
 `"tts-trial-images.free-disk" = "true"` on its published target, and its build frees about 35 GB more first.
 
 `models/audiocpp/model.hcl` is the pattern for a recipe, `models/tontaube/` for a model with its own Dockerfile. Every

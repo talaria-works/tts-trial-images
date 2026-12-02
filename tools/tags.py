@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from tools.scan import OWNED_LABEL
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -229,9 +231,18 @@ class Tagger:
         raise TagError(msg)
 
     def image(self, name: str) -> Image:
-        """The published image for a target."""
+        """The published image for a target, which must declare its owned paths (the private scan reads those)."""
+        self.owned_paths(name)
         tag = f"{self.upstream_commit(name)[:8]}-{self.digest(name)[:12]}"
         return Image(target=name, repository=f"{self.registry}/{name}", tag=tag)
+
+    def owned_paths(self, name: str) -> list[str]:
+        """The paths a published target's image holds that the owner controls (its OWNED_LABEL), or an error."""
+        paths = _strs(self._spec(name).get("labels", {}), f"{name}.labels").get(OWNED_LABEL, "").split()
+        if not paths or not all(p.startswith("/") for p in paths):
+            msg = f"{name} declares no {OWNED_LABEL} label of absolute paths: name what the owner controls in it"
+            raise TagError(msg)
+        return paths
 
     def free_disk(self, name: str) -> bool:
         """Whether the target's labels ask for the runner's disk to be freed before its build."""
@@ -316,8 +327,9 @@ def check(root: Path, registry: str) -> int:
         raise TagError(msg)
     for name in names:
         tagger.digest(name)  # every input pinned: a floating one raises
+        owned = " ".join(tagger.owned_paths(name))
         builds = " ".join(tagger.closure(name))
-        sys.stdout.write(f"{name}: upstream {tagger.upstream_commit(name)[:8]}, builds {builds}\n")
+        sys.stdout.write(f"{name}: upstream {tagger.upstream_commit(name)[:8]}, builds {builds}, owns {owned}\n")
     return 0
 
 
