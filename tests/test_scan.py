@@ -75,6 +75,22 @@ def test_a_clean_image_has_no_findings() -> None:
         ),
         (b'"-----BEGIN EC ' + b'PRIVATE KEY-----\\nMHcCAQEEIPAKWV7pZe9c5EubMNfAEKWRQtPMvlO9Hehw"', "private key"),
         (b"key_id = 'AKIA" + b"Q3EGRIYBTPZ5WLKM'", "AWS key"),
+        (
+            (
+                b"-----BEGIN RSA "
+                b"PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0F1E2D3C4B5A69788796A5B4C3D2E1F0\n\n"
+                b"kWb2s0Qy1fQm7Hc3o9d6ZpXvA4tLr8nYeU5iGjK0wMzCxBbNnTtRrSsPpOoIiUu"
+            ),
+            "private key",
+        ),
+        (
+            (
+                b'"-----BEGIN EC '
+                b"PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,00FF\\n\\n"
+                b'MHcCAQEEIPAKWV7pZe9c5EubMNfAEKWRQtPMvlO9Hehw"'
+            ),
+            "private key",
+        ),
     ],
 )
 def test_each_pattern_is_found_and_only_its_kind_is_printed(data: bytes, kind: str) -> None:
