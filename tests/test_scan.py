@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import bz2
+import codecs
 import gzip
 import hashlib
 import io
 import json
+import lzma
 import subprocess
 import tarfile
 import zipfile
@@ -575,3 +578,113 @@ def test_owned_paths_are_read_from_the_label() -> None:
     assert scan.is_owned("/opt/a/x", ("/opt/a",))
     assert scan.is_owned("/opt/a", ("/opt/a/",))
     assert not scan.is_owned("/opt/ab/x", ("/opt/a",))
+
+
+@pytest.mark.parametrize("mode", ["staged", "tree"])
+def test_a_repository_scan_reads_a_binary_looking_file(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The binary skip is for an image's files only: the repository's own files meet every rule."""
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SCAN_PATTERNS", PRIVATE)
+    (root / "data.bin").write_bytes(b"\x00\x01 built on nas.example-home.lan\n")
+    subprocess.run(["git", "add", "data.bin"], cwd=root, check=True)
+    assert scan.main([mode]) == 1
+
+
+@pytest.mark.parametrize("mode", ["push", "history"])
+def test_a_patch_with_an_early_nul_does_not_hide_the_history(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SCAN_PATTERNS", PRIVATE)
+    (root / "notes.txt").write_text("built on nas.example-home.lan\n")
+    _commit(root, "notes")
+    lines = b"x\n" * 4001  # git reads data.txt as text: its NUL comes after the first 8,000 bytes
+    (root / "data.txt").write_bytes(lines + b"\0 one\n")
+    _commit(root, "data")
+    (root / "data.txt").write_bytes(lines + b"\0 two\n")
+    _commit(root, "data again")
+    newest = subprocess.run(["git", "log", "-p", "-1"], cwd=root, capture_output=True, check=True).stdout
+    assert b"\0" in newest[: scan.BINARY_SNIFF]  # the log starts with a patch holding a NUL
+    assert scan.main([mode]) == 1
+
+
+UTF16_TEXT = "built on nas.example-home.lan\n"
+UTF16_FORMS = {
+    "le": UTF16_TEXT.encode("utf-16-le"),
+    "be": UTF16_TEXT.encode("utf-16-be"),
+    "le-bom": codecs.BOM_UTF16_LE + UTF16_TEXT.encode("utf-16-le"),
+    "be-bom": codecs.BOM_UTF16_BE + UTF16_TEXT.encode("utf-16-be"),
+}
+
+
+@pytest.mark.parametrize("data", UTF16_FORMS.values(), ids=UTF16_FORMS.keys())
+def test_utf16_text_is_read_by_every_rule(data: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scan.load_private(PRIVATE)
+    assert _found(_tar({"opt/notes.txt": data})) == [f"/opt/notes.txt: {HOST}"]
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SCAN_PATTERNS", PRIVATE)
+    (root / "notes.txt").write_bytes(data)
+    subprocess.run(["git", "add", "notes.txt"], cwd=root, check=True)
+    assert scan.main(["staged"]) == 1
+
+
+def test_utf16_text_split_across_chunks_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "CHUNK", scan.BINARY_SNIFF + 1)  # odd: a chunk ends inside a code unit
+    scan.load_private(PRIVATE)
+    data = ("x" * 9000 + " nas.example-home.lan ").encode("utf-16-le")
+    assert _found(_tar({"opt/notes.txt": data})) == [f"/opt/notes.txt: {HOST}"]
+
+
+def test_utf16_is_told_only_by_a_bom_or_nuls_beside_text() -> None:
+    assert scan.utf16_encoding(codecs.BOM_UTF16_BE + b"\x00a") == "utf-16"
+    assert scan.utf16_encoding("text".encode("utf-16-le")) == "utf-16-le"
+    assert scan.utf16_encoding("text".encode("utf-16-be")) == "utf-16-be"
+    assert scan.utf16_encoding(b"plain text") is None
+    assert scan.utf16_encoding(FLAC) is None
+    assert scan.utf16_encoding(bytes(64)) is None
+
+
+COMPRESSORS = {"gz": gzip.compress, "bz2": bz2.compress, "xz": lzma.compress}
+
+
+@pytest.mark.parametrize("ext", COMPRESSORS)
+def test_a_compressed_file_is_read_decompressed(ext: str) -> None:
+    scan.load_private(PRIVATE)
+    compress = COMPRESSORS[ext]
+    layer = {
+        f"opt/folivox/notes.txt.{ext}": compress(b"built on nas.example-home.lan\n"),
+        f"opt/folivox/src.tar.{ext}": compress(_tar({"a/readme.txt": b"see /mnt/c/" + b"Users/someone"})),
+    }
+    assert sorted(_found(_tar(layer))) == [
+        f"/opt/folivox/notes.txt.{ext}: {HOST}",
+        f"/opt/folivox/src.tar.{ext}!/a/readme.txt: personal path",
+    ]
+
+
+def test_a_compressed_file_is_read_to_its_cap_and_noted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "DECOMPRESSED_MAX_BYTES", 1000)
+    monkeypatch.setattr(scan, "NOTES", [])
+    scan.load_private(PRIVATE)
+    layer = {
+        "opt/late.gz": gzip.compress(b"a" * 2000 + b" nas.example-home.lan "),
+        "opt/early.gz": gzip.compress(b" nas.example-home.lan " + b"a" * 2000),
+        "opt/small.gz": gzip.compress(b"a" * 999),
+    }
+    assert _found(_tar(layer)) == [f"/opt/early.gz: {HOST}"]
+    assert scan.NOTES == [
+        "/opt/late.gz: read to its first 1,000 bytes decompressed",
+        "/opt/early.gz: read to its first 1,000 bytes decompressed",
+    ]
+
+
+def test_compressed_data_that_will_not_decompress_is_a_finding() -> None:
+    layer = {
+        "opt/broken.gz": gzip.compress(b"some text " * 100)[:40] + b"not deflate data",
+        "opt/notes.txt": b"BZh is how this line starts, and it is text",  # the magic alone is not bzip2
+    }
+    assert _found(_tar(layer)) == [f"/opt/broken.gz: {scan.UNREADABLE}"]

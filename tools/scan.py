@@ -15,12 +15,14 @@ Model weights (a weights extension over WEIGHTS_MIN_BYTES) are findings too: the
 The credential patterns (CREDENTIALS) have the shape of a real secret, not of code that handles one: a private key needs
 KEY_MIN_BASE64 characters of key body after its header however the key is wrapped, quoted, escaped or indented (see
 _key_body), and AWS's documented example keys (ending EXAMPLE) are not keys. A compiled file (a valid ELF header, see
-is_elf) skips the private key check, as its libraries carry published self-test keys (GnuTLS, libssh). A binary file
-(a NUL byte in its first BINARY_SNIFF bytes, as git decides; ELF is one) skips the private rules that aren't paths,
-whose short names and IP shapes occur by chance in compiled code, audio, models and compressed data. Personal paths,
-path rules and tokens read every file, and a file's name is always read. A token that upstream publishes on purpose (a
-public CI sandbox's) is listed in KNOWN_PUBLIC by the SHA-256 of the matched text, never the text, with the upstream
-file's URL; only a token kind can be listed.
+is_elf) skips the private key check, as its libraries carry published self-test keys (GnuTLS, libssh). In an image, a
+binary file (a NUL byte in its first BINARY_SNIFF bytes, as git decides; ELF is one) skips the private rules that aren't
+paths, whose short names and IP shapes occur by chance in compiled code, audio, models and compressed data; the
+repository's own files, commits and patches meet every rule whatever their bytes. UTF-16 text (a BOM, or NULs beside
+ASCII) is decoded and read by every pattern too, and an image's gzip, bzip2 and xz files are decompressed (a tar inside
+opened, anything else read to DECOMPRESSED_MAX_BYTES). Personal paths, path rules and tokens read every file, and a
+file's name is always read. A token that upstream publishes on purpose (a public CI sandbox's) is listed in KNOWN_PUBLIC
+by the SHA-256 of the matched text, never the text, with the upstream file's URL; only a token kind can be listed.
 
     python -m tools.scan image IMAGE     every layer of a local image (docker save), its config and history included
     python -m tools.scan staged          the staged files (the pre-commit hook)
@@ -35,22 +37,26 @@ no private patterns. Exit 1 when anything is found.
 from __future__ import annotations
 
 import argparse
+import bz2
+import codecs
 import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 PATTERNS: dict[str, re.Pattern[bytes]] = {
     # Each starts with a literal, which lets re skip ahead to it (a leading \b or alternation makes it try every byte,
@@ -119,6 +125,26 @@ CHUNK = 1 << 20
 OVERLAP = KEY_WINDOW  # longer than any match, so a match split across two chunks is still found whole
 TAR_MAGIC_OFFSET = 257
 GZIP_MAGIC = b"\x1f\x8b"
+GZIP_DEFLATE = GZIP_MAGIC + b"\x08"  # gzip's magic and its one compression method
+BZIP2_MAGIC = b"BZh"  # then the block size, a digit, and a block's (or the end of stream's) magic
+BZIP2_BLOCKS = (b"\x31\x41\x59\x26\x53\x59", b"\x17\x72\x45\x38\x50\x90")
+XZ_MAGIC = b"\xfd7zXZ\x00"
+UNREADABLE = "compressed data that would not decompress"  # a finding: what it holds was not read
+DECOMPRESSED_MAX_BYTES = 256 * 1024 * 1024  # a compressed file that isn't a tar is read this far (a bomb stops here)
+UTF16_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+UTF16_SNIFF = 512  # bytes looked at to tell UTF-16 without a BOM
+UTF16_MIN_UNITS = 4  # code units needed to call a file UTF-16 without a BOM
+UTF16_TEXT = frozenset(b"\t\n\r" + bytes(range(0x20, 0x7F)))
+# what a scan could not read in full (a compressed file cut at its cap, or one that would not decompress), masked
+NOTES: list[str] = []
+
+
+class Reader(Protocol):
+    """Anything scan_stream reads: read(size) gives at most size bytes, b"" at the end."""
+
+    def read(self, size: int = -1, /) -> bytes:
+        """Up to size bytes."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -368,12 +394,27 @@ def scan_bytes(where: str, data: bytes) -> list[Finding]:
     return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
 
+def utf16_encoding(head: bytes) -> str | None:
+    """The codec of a file that starts as UTF-16 text (a BOM, or NULs alternating with ASCII text), else None."""
+    if head.startswith(UTF16_BOMS):
+        return "utf-16"  # the decoder reads the BOM for the byte order
+    units = len(head[:UTF16_SNIFF]) // 2
+    if units < UTF16_MIN_UNITS:
+        return None
+    pairs = [(head[2 * i], head[2 * i + 1]) for i in range(units)]
+    if sum(low in UTF16_TEXT and high == 0 for low, high in pairs) * 4 >= units * 3:
+        return "utf-16-le"
+    if sum(high == 0 and low in UTF16_TEXT for high, low in pairs) * 4 >= units * 3:
+        return "utf-16-be"
+    return None
+
+
 def is_binary(head: bytes) -> bool:
     """Whether a file starting with head is binary: a NUL byte in its first BINARY_SNIFF bytes, as git decides."""
     return b"\0" in head[:BINARY_SNIFF]
 
 
-def _read_full(stream: IO[bytes], size: int) -> bytes:
+def _read_full(stream: Reader, size: int) -> bytes:
     """Up to size bytes, fewer only at the end of the stream (a gzip stream's read can stop short)."""
     data = stream.read(size)
     while len(data) < size and (more := stream.read(size - len(data))):
@@ -381,20 +422,31 @@ def _read_full(stream: IO[bytes], size: int) -> bytes:
     return data
 
 
-def scan_stream(where: str, stream: IO[bytes], *, elf: bool = False, private: bool = True) -> list[Finding]:
+def scan_stream(
+    where: str, stream: Reader, *, elf: bool = False, private: bool = True, sniff: bool = False
+) -> list[Finding]:
     """scan_bytes over a stream, a chunk at a time with the end of the chunk before; each pattern reported once.
 
-    Whether the file is binary is told by its first chunk (CHUNK is larger than BINARY_SNIFF).
+    sniff (an image's file, never a repository scan) lets the first chunk tell a binary file (CHUNK is larger than
+    BINARY_SNIFF). When the first chunk shows UTF-16 text, the text is also decoded and read by every pattern.
     """
     found: set[str] = set()
-    tail = b""
+    tail = text_tail = b""
     binary: bool | None = None
+    decoder: codecs.IncrementalDecoder | None = None
     while chunk := _read_full(stream, CHUNK):
         if binary is None:
-            binary = is_binary(chunk)
+            binary = sniff and is_binary(chunk)
+            encoding = utf16_encoding(chunk)
+            if encoding is not None:
+                decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         window = tail + chunk
         found.update(_kinds(window, elf=elf, binary=binary, private=private))
         tail = window[-OVERLAP:]
+        if decoder is not None:
+            text = text_tail + decoder.decode(chunk).encode("utf-8", "surrogatepass")
+            found.update(_kinds(text, private=private))
+            text_tail = text[-OVERLAP:]
     return [Finding(mask(where), kind) for kind in PATTERNS if kind in found]
 
 
@@ -432,9 +484,10 @@ def scan_member(where: str, size: int, handle: IO[bytes], depth: int, scope: Sco
         yield Finding(mask(where), "model weights")
     head, stream = _peek(handle)
     nested = depth < MAX_DEPTH
-    if nested and head.startswith(GZIP_MAGIC) and lower.endswith((".tar.gz", ".tgz")):
-        with gzip.GzipFile(fileobj=stream) as unzipped:
-            yield from scan_tar(unzipped, f"{where}!", depth + 1, scope)
+    opener = _opener(head)
+    if nested and opener is not None:
+        with cast("IO[bytes]", opener(stream, "rb")) as unpacked:
+            yield from _scan_compressed(where, unpacked, depth, scope)
     elif nested and _is_tar(head):
         yield from scan_tar(stream, f"{where}!", depth + 1, scope)
     elif nested and head.startswith(b"PK") and lower.endswith(ARCHIVE_SUFFIXES) and size <= ARCHIVE_MAX_BYTES:
@@ -445,7 +498,53 @@ def scan_member(where: str, size: int, handle: IO[bytes], depth: int, scope: Sco
                         inner = Scope(private=scope.private)
                         yield from scan_member(f"{where}!/{info.filename}", info.file_size, member, depth + 1, inner)
     else:
-        yield from scan_stream(where, stream, elf=is_elf(head), private=scope.private)
+        yield from scan_stream(where, stream, elf=is_elf(head), private=scope.private, sniff=True)
+
+
+def _opener(head: bytes) -> Callable[..., object] | None:
+    """How to open a gzip, bzip2 or xz file as a decompressed stream, told by its first bytes; else None."""
+    if head.startswith(GZIP_DEFLATE):
+        return gzip.open
+    if head.startswith(BZIP2_MAGIC) and head[3:4].isdigit() and head[4:10] in BZIP2_BLOCKS:
+        return bz2.open
+    if head.startswith(XZ_MAGIC):
+        return lzma.open
+    return None
+
+
+class _Capped:
+    """A stream read only to limit bytes; cut says there was more."""
+
+    def __init__(self, stream: IO[bytes], limit: int) -> None:
+        self.stream, self.left, self.cut = stream, limit, False
+
+    def read(self, size: int = -1, /) -> bytes:
+        if self.left <= 0:
+            self.cut = self.cut or bool(self.stream.read(1))
+            return b""
+        data = self.stream.read(self.left if size < 0 else min(size, self.left))
+        self.left -= len(data)
+        return data
+
+
+def _scan_compressed(where: str, unpacked: IO[bytes], depth: int, scope: Scope) -> Iterator[Finding]:
+    """A gzip, bzip2 or xz file: a tar inside is opened, anything else read to DECOMPRESSED_MAX_BYTES.
+
+    The decompressed bytes are read as an image's file. One cut at the cap goes in NOTES; one that won't decompress is
+    a finding (UNREADABLE), as the rest of it was never read.
+    """
+    capped = _Capped(unpacked, DECOMPRESSED_MAX_BYTES)
+    try:
+        head = cast("io.BufferedReader", unpacked).peek(512)[:512]
+        if _is_tar(head):
+            yield from scan_tar(unpacked, f"{where}!", depth + 1, scope)
+            return
+        yield from scan_stream(where, capped, private=scope.private, sniff=True)
+    except (OSError, EOFError, zlib.error, lzma.LZMAError, tarfile.TarError):
+        yield Finding(mask(where), UNREADABLE)
+        return
+    if capped.cut:
+        NOTES.append(f"{mask(where)}: read to its first {DECOMPRESSED_MAX_BYTES:,} bytes decompressed")
 
 
 def is_owned(path: str, owned: tuple[str, ...]) -> bool:
@@ -573,6 +672,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ScanError as e:
         sys.stderr.write(f"scan: {e}\n")
         return USAGE_EXIT
+    for note in NOTES:
+        sys.stderr.write(f"scan: not read in full: {note}\n")
+    if NOTES:
+        sys.stderr.write(f"scan: {len(NOTES)} compressed files not read in full\n")
     for finding in findings:
         sys.stdout.write(f"{finding}\n")
     sys.stdout.write(f"scan {mode}: {'clean' if not findings else f'{len(findings)} findings'}\n")

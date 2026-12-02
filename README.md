@@ -23,21 +23,24 @@ licences forbid redistributing them). The check runs before anything is public:
 - **Before a commit:** the pre-commit hook runs `tools/scan.py staged` and gitleaks on the staged files.
 - **Before a push:** the pre-push hook scans every commit not on a remote yet, in case a commit skipped its hook.
 - **In CI, as a backstop:** the lint job scans the tree, the validate job every commit in the history, and each image is
-  scanned layer by layer (deleted lower-layer files included, archives opened, weights refused) before it reaches the
-  registry. That last scan is the first check for what CI fetches itself: upstream sources and base images.
+  scanned layer by layer (deleted lower-layer files included, archives and gzip, bzip2 and xz files opened, UTF-16 text
+  decoded, weights refused) before it reaches the registry. That last scan is the first check for what CI fetches
+  itself: upstream sources and base images.
 
 The scan's public patterns are in `tools/scan.py`. The owner's own names, paths and addresses can't be written in a public
 file, so they come from the owner's public-repo-guard rules (kept in homelab): on the workstation from
 `~/.config/hk/public-repo-guard.patterns`, in CI from the `SCAN_PATTERNS` repository secret, which a push to the registry
-requires. Findings name the pattern and the place, never the text found. The credential patterns
-match real secrets, not code that handles them (a private key needs its body; AWS's documented example keys don't
-count). Compiled libraries (a valid ELF header) skip the key check, as they carry published self-test keys. Binary files
-(a NUL byte in the first 8,000 bytes, as git decides) skip the private rules that aren't paths: short names and IP
-shapes occur by chance in compiled code, audio, models and compressed data. Personal paths, path rules and tokens are
-searched in every file. A token upstream publishes on purpose is skipped once it is listed, by hash,
-in `tools/known-public.txt`. A private rule's name is private too: findings give only an id from its hash. In an image the private rules read
-only the owned paths each model declares (see "Adding a model"), every file name, and the config and history. The registry
-cache (`<image>:buildcache`) holds every build stage, which the scan does not read, so the packages stay private.
+requires. Findings name the pattern and the place, never the text found. The credential patterns match real secrets, not
+code that handles them (a private key needs its body; AWS's documented example keys don't count). Compiled libraries (a
+valid ELF header) skip the key check, as they carry published self-test keys. In an image, binary files (a NUL byte in
+the first 8,000 bytes, as git decides) skip the private rules that aren't paths: short names and IP shapes occur by
+chance in compiled code, audio, models and compressed data. This repository's own files, commits and patches meet every
+rule whatever their bytes. Personal paths, path rules and tokens are searched in every file. A compressed file that
+won't decompress is a finding, and one that decompresses past 256 MiB is read that far and listed in the scan's output.
+A token upstream publishes on purpose is skipped once it is listed, by hash, in `tools/known-public.txt`. A private
+rule's name is private too: findings give only an id from its hash. In an image the private rules read only the owned
+paths each model declares (see "Adding a model"), every file name, and the config and history. The registry cache
+(`<image>:buildcache`) holds every build stage, which the scan does not read, so the packages stay private.
 
 **Before your first commit,** run `mise run setup`: it installs the tools and the git hooks.
 
