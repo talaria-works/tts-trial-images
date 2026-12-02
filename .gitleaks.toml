@@ -1,0 +1,8 @@
+# gitleaks' default rules, minus the bytecode Python writes beside the sources (ignored by git, never committed), where
+# the compiler joins the split stand-in secrets of tests/test_scan.py back together.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Python bytecode caches"
+paths = ['''(^|/)__pycache__/''']

@@ -155,8 +155,11 @@ def test_check_accepts_a_dirty_tree_and_names_each_image(checkout: Path, capsys:
     hcl.write_text(hcl.read_text() + "\n")
     assert tags.main(["--root", str(checkout), "check"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "tts-trial-audiocpp: upstream d3964d7e, builds tts-trial-audiocpp audiocpp qa",
-        "tts-trial-tontaube: upstream ef254ca3, builds tts-trial-tontaube tontaube qa",
+        (
+            "tts-trial-audiocpp: upstream d3964d7e, builds tts-trial-audiocpp audiocpp qa,"
+            " owns /opt/audiocpp /opt/folivox /opt/qa/bin"
+        ),
+        "tts-trial-tontaube: upstream ef254ca3, builds tts-trial-tontaube tontaube qa, owns /opt/folivox /opt/qa/bin",
     ]
 
 
@@ -165,7 +168,7 @@ def test_check_accepts_a_dirty_tree_and_names_each_image(checkout: Path, capsys:
     [
         (
             "docker-bake.hcl",
-            "folivox.git#c7421497c91b8ebec952f3f9ed91a523e5f8e5be:src",
+            "folivox.git#3042db37b3494f271872b5ed88e00195a0df7c21:src",
             "folivox.git#xall:src",
             "context folivox is not a git URL at a full commit",
         ),
@@ -229,3 +232,13 @@ def test_override_is_valid_bake_input(checkout: Path, tmp_path: Path) -> None:
     target = json.loads(printed)["target"]["tts-trial-tontaube"]
     assert target["tags"] == [tagger.image("tts-trial-tontaube").ref]
     assert target["contexts"]["base"] == "target:tontaube"
+
+
+def test_a_published_image_without_owned_paths_is_refused(checkout: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    hcl = checkout / "models/tontaube/model.hcl"
+    text = hcl.read_text()
+    line = next(line for line in text.splitlines() if "tts-trial-images.owned-paths" in line)
+    hcl.write_text(text.replace(line + "\n", ""))
+    _commit(checkout)
+    assert tags.main(["--root", str(checkout), "check"]) == 1
+    assert "tts-trial-tontaube declares no tts-trial-images.owned-paths label" in capsys.readouterr().err

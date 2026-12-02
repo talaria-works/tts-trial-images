@@ -20,8 +20,11 @@ target "tts-trial-tontaube" {
   contexts = {
     base = "target:tontaube"
   }
-  # The vLLM base and the QA layer outgrow a runner's free disk (it ran out on 2026-12-02): free it first.
   labels = {
+    # The vLLM base and the QA layer outgrow a runner's free disk (it ran out on 2026-12-02): free it first.
     "tts-trial-images.free-disk" = "true"
+    # What the owner controls in this image (the private scan reads these): Folivox (the owner's fork) and the QA
+    # wrapper from recipes/qa. Tontaube and vLLM are third-party.
+    "tts-trial-images.owned-paths" = "/opt/folivox /opt/qa/bin"
   }
 }

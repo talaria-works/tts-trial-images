@@ -23,14 +23,24 @@ licences forbid redistributing them). The check runs before anything is public:
 - **Before a commit:** the pre-commit hook runs `tools/scan.py staged` and gitleaks on the staged files.
 - **Before a push:** the pre-push hook scans every commit not on a remote yet, in case a commit skipped its hook.
 - **In CI, as a backstop:** the lint job scans the tree, the validate job every commit in the history, and each image is
-  scanned layer by layer (deleted lower-layer files included, archives opened, weights refused) before it reaches the
-  registry. That last scan is the first check for what CI fetches itself: upstream sources and base images.
+  scanned layer by layer (deleted lower-layer files included, archives and gzip, bzip2 and xz files opened, UTF-16 text
+  decoded, weights refused) before it reaches the registry. That last scan is the first check for what CI fetches
+  itself: upstream sources and base images.
 
 The scan's public patterns are in `tools/scan.py`. The owner's own names, paths and addresses can't be written in a public
 file, so they come from the owner's public-repo-guard rules (kept in homelab): on the workstation from
 `~/.config/hk/public-repo-guard.patterns`, in CI from the `SCAN_PATTERNS` repository secret, which a push to the registry
-requires. Findings name the pattern and the place, never the text found. The registry cache (`<image>:buildcache`) holds
-every build stage, which the scan does not read, so the packages stay private.
+requires. Findings name the pattern and the place, never the text found. The credential patterns match real secrets, not
+code that handles them (a private key needs its body; AWS's documented example keys don't count). Compiled libraries (a
+valid ELF header) skip the key check, as they carry published self-test keys. In an image, binary files (a NUL byte in
+the first 8,000 bytes, as git decides) skip the private rules that aren't paths: short names and IP shapes occur by
+chance in compiled code, audio, models and compressed data. This repository's own files, commits and patches meet every
+rule whatever their bytes. Personal paths, path rules and tokens are searched in every file. A compressed file that
+won't decompress is a finding, and one that decompresses past 256 MiB is read that far and listed in the scan's output.
+A token upstream publishes on purpose is skipped once it is listed, by hash, in `tools/known-public.txt`. A private
+rule's name is private too: findings give only an id from its hash. In an image the private rules read only the owned
+paths each model declares (see "Adding a model"), every file name, and the config and history. The registry cache
+(`<image>:buildcache`) holds every build stage, which the scan does not read, so the packages stay private.
 
 **Before your first commit,** run `mise run setup`: it installs the tools and the git hooks.
 
@@ -60,7 +70,11 @@ A model is one folder, `models/<name>/`, usually holding one file, `model.hcl`:
 
 `tools/tags.py` refuses an input that can float: a git context without a full commit, an image context without a digest,
 or a base image (a build argument a FROM names) without `@sha256:`. A recipe's new named context is added to
-`named_contexts` in `policy/dockerfile.rego`. A model too big for a runner's free disk (about 87 GB) sets the label
+`named_contexts` in `policy/dockerfile.rego`. Every published target declares the paths in its image that the owner controls, as
+`"tts-trial-images.owned-paths" = "/opt/folivox /opt/qa/bin ..."` in its labels: the build of an owner's fork, Folivox,
+files from this repository. The image scan's private rules read only those paths (with every file name, and the image's
+config and history); third-party packages, pinned by digest or hash, can't hold the owner's data. `tools/tags.py`
+refuses a published target without the label. A model too big for a runner's free disk (about 87 GB) sets the label
 `"tts-trial-images.free-disk" = "true"` on its published target, and its build frees about 35 GB more first.
 
 `models/audiocpp/model.hcl` is the pattern for a recipe, `models/tontaube/` for a model with its own Dockerfile. Every
@@ -76,8 +90,8 @@ same tag; a change to any input changes exactly the tags that depend on it. `pyt
 
 The `images` workflow builds only the tags the registry lacks: pull requests build them without pushing, main pushes them,
 and a weekly run rebuilds every image without pushing. Only main publishes: its jobs alone get `packages: write`. `gh workflow run images.yml -f target=<image> -f force=true
--f push=true` rebuilds one by hand. `.github/workflows/build-one.yml` builds one image and can be called from other
-repositories with their own bake files.
+-f push=true` rebuilds one by hand. Both jobs run `.github/actions/build-image`, which tags, builds, scans and (on main)
+pushes one image.
 
 ## Development
 

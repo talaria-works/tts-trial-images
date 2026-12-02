@@ -25,4 +25,9 @@ target "tts-trial-audiocpp" {
   contexts = {
     base = "target:audiocpp"
   }
+  labels = {
+    # What the owner controls in this image (the private scan reads these): the build of the owner's audio.cpp fork,
+    # Folivox (the owner's fork) and the QA wrapper from recipes/qa. CUDA and the rest are third-party.
+    "tts-trial-images.owned-paths" = "/opt/audiocpp /opt/folivox /opt/qa/bin"
+  }
 }
